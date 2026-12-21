@@ -1,9 +1,9 @@
 //! Extracting pages with annotations, and references that cannot be copied as they are.
 
 use hayro_syntax::Pdf;
-use hayro_syntax::object::dict::keys::{ANNOTS, DEST, P, PARENT, POPUP, SUBTYPE, TYPE};
+use hayro_syntax::object::dict::keys::{ANNOTS, CONTENTS, DEST, P, PARENT, POPUP, SUBTYPE, TYPE};
 use hayro_syntax::object::{
-    Array, Dict, MaybeRef, Name, Null, Number, ObjRef, Object, ObjectIdentifier,
+    Array, Dict, MaybeRef, Name, Null, Number, ObjRef, Object, ObjectIdentifier, Stream,
 };
 use hayro_write::{
     ChunkSettings, ExtractionError, ExtractionQuery, Unreadable, UnreadablePart, extract,
@@ -639,4 +639,67 @@ fn whole_numbers_are_copied_exactly_or_refused() {
         refusal(&ink("4294967295"), page).unwrap_err().to_string(),
         "the number 4294967295 in object 5 0 can't be written exactly"
     );
+}
+
+/// Flate data as hexadecimal text: `1 w ` in a block, then a last block for `2 w ` that is cut
+/// off after two bytes.
+const CUT_OFF: &str = "000400fbff31207720010400fbff3220";
+
+/// The same with the second block's length damaged.
+const DAMAGED: &str = "000400fbff31207720010400000032207720";
+
+fn hex_flate(data: &str) -> String {
+    format!(
+        "<< /Length {} /Filter [/ASCIIHexDecode /FlateDecode] /DecodeParms [null null] /Key 7 >>\nstream\n{data}\nendstream",
+        data.len()
+    )
+}
+
+/// Damaged Flate data decodes to its start only, so it is copied as it is. A page's streams that
+/// have to be joined are decoded for that, so there it is refused.
+#[test]
+fn damaged_flate_data_is_copied_unchanged_or_refused() {
+    let good = "<< /Length 3 >>\nstream\n3 w\nendstream";
+    for data in [CUT_OFF, DAMAGED] {
+        let bad = hex_flate(data);
+        for contents in ["5 0 R", "[5 0 R]", "[null 5 0 R 99 0 R]"] {
+            let source = one_page("", &format!("/Contents {contents}"), &[good, &bad]);
+            assert!(
+                source.pages()[0]
+                    .page_stream()
+                    .unwrap()
+                    .starts_with(b"1 w ")
+            );
+
+            let out = extracted(&source, &[ExtractionQuery::Page(0)]);
+            let copy = out.pages()[0].raw().get::<Stream<'_>>(CONTENTS).unwrap();
+            assert_eq!(copy.raw_data().as_ref(), data.as_bytes(), "{contents}");
+            assert_eq!(copy.dict().get::<Number>(b"Key").unwrap().as_i64(), 7);
+
+            let form = refusal(&source, ExtractionQuery::XObject(0)).unwrap();
+            assert!(
+                form.contains(&format!("stream\n{data}\nendstream")),
+                "{form}"
+            );
+            assert!(
+                form.contains("/Filter [/ASCIIHexDecode /FlateDecode]"),
+                "{form}"
+            );
+            assert!(form.contains("/DecodeParms [null null]"), "{form}");
+        }
+
+        let joined = one_page("", "/Contents [4 0 R 5 0 R]", &[good, &bad]);
+        for query in [ExtractionQuery::Page(0), ExtractionQuery::XObject(0)] {
+            let what = refusal(&joined, query).unwrap_err();
+            assert_eq!(what.object, Some(ObjectIdentifier::new(5, 0)));
+            assert_eq!(what.part, UnreadablePart::Stream);
+        }
+
+        let appearance = two_pages("[5 0 R]", &["<< /AP << /N 6 0 R >> >>", &bad]);
+        let copied = refusal(&appearance, ExtractionQuery::Page(0)).unwrap();
+        assert!(
+            copied.contains(&format!("stream\n{data}\nendstream")),
+            "{copied}"
+        );
+    }
 }

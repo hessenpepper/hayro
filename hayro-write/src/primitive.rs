@@ -1,5 +1,6 @@
 use crate::{
-    ExtractionContext, Unreadable, UnreadablePart, checked_entries, checked_items, resolved_entry,
+    ExtractionContext, Unreadable, UnreadablePart, checked_entries, checked_entry, checked_items,
+    resolved_entry,
 };
 use hayro_syntax::Filter;
 use hayro_syntax::object;
@@ -163,7 +164,7 @@ pub(crate) fn write_indirect(
     }
 }
 
-fn write_stream(
+pub(crate) fn write_stream(
     stream: &Stream<'_>,
     chunk: &mut Chunk,
     id: Ref,
@@ -183,6 +184,26 @@ fn write_stream(
         ctx,
         &[LENGTH, FILTER, DECODE_PARMS, DP],
     )?;
+    write_filters(stream, obj.deref_mut(), ctx)
+}
+
+/// Writes how `stream`'s raw data is encoded to the dictionary of its copy. The raw data is
+/// decrypted, so a crypt filter is left out.
+pub(crate) fn write_filters(
+    stream: &Stream<'_>,
+    out: &mut Dict<'_>,
+    ctx: &mut ExtractionContext<'_>,
+) -> Result<(), Unreadable> {
+    let dict = stream.dict();
+
+    if stream.filters().first() != Some(&Filter::Crypt) {
+        for key in [FILTER, DECODE_PARMS, DP] {
+            if let Some(value) = checked_entry(dict, key)? {
+                value.write_direct(out.insert(pdf_writer::Name(key)), ctx)?;
+            }
+        }
+        return Ok(());
+    }
 
     for (key, sources) in [(FILTER, &[FILTER][..]), (DECODE_PARMS, &[DECODE_PARMS, DP])] {
         for source in sources {
@@ -196,7 +217,7 @@ fn write_stream(
             .unwrap_or_default();
 
         if !rest.is_empty() {
-            let mut array = obj.insert(pdf_writer::Name(key)).array();
+            let mut array = out.insert(pdf_writer::Name(key)).array();
             for item in rest {
                 item.write_direct(array.push(), ctx)?;
             }

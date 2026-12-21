@@ -76,6 +76,20 @@ impl<'a> Stream<'a> {
 
     /// Return the decoded data of a stream that doesn't use an image filter.
     pub fn decoded_data(&self) -> Result<Cow<'a, [u8]>, DecodeFailure> {
+        self.check_no_image_filter()?;
+        self.decoded()
+    }
+
+    /// Return the decoded data of a stream that doesn't use an image filter, or
+    /// [`DecodeFailure::Incomplete`] where [`Stream::decoded_data`] returns the data up to where
+    /// it is damaged or cut off.
+    pub fn decoded_in_full(&self) -> Result<Cow<'a, [u8]>, DecodeFailure> {
+        self.check_no_image_filter()?;
+        self.decode(&ImageDecodeParams::default(), Filter::apply_in_full)
+            .map(|r| r.data)
+    }
+
+    fn check_no_image_filter(&self) -> Result<(), DecodeFailure> {
         if self.filters().iter().any(|filter| {
             matches!(
                 filter,
@@ -88,13 +102,21 @@ impl<'a> Stream<'a> {
             return Err(DecodeFailure::ImageDecode);
         }
 
-        self.decoded()
+        Ok(())
     }
 
     /// Return the decoded data of the stream, with image metadata if available.
     pub fn decoded_image(
         &self,
         image_params: &ImageDecodeParams,
+    ) -> Result<FilterResult<'a>, DecodeFailure> {
+        self.decode(image_params, Filter::apply)
+    }
+
+    fn decode(
+        &self,
+        image_params: &ImageDecodeParams,
+        apply: ApplyFilter,
     ) -> Result<FilterResult<'a>, DecodeFailure> {
         if matches!(
             self.dict.get::<Object<'_>>(F),
@@ -118,7 +140,8 @@ impl<'a> Stream<'a> {
                 continue;
             }
 
-            let new = filter.apply(
+            let new = apply(
+                filter,
                 current.as_ref().map(|c| c.data.as_ref()).unwrap_or(&data),
                 params,
                 image_params,
@@ -253,6 +276,13 @@ impl<'a> ObjectRefLike<'a> for Stream<'a> {
     }
 }
 
+type ApplyFilter = fn(
+    &Filter,
+    &[u8],
+    &Dict<'_>,
+    &ImageDecodeParams,
+) -> Result<FilterResult<'static>, DecodeFailure>;
+
 /// Additional parameters for decoding images.
 #[derive(Clone, PartialEq, Default)]
 pub struct ImageDecodeParams {
@@ -275,6 +305,8 @@ pub enum DecodeFailure {
     ImageDecode,
     /// A data stream failed to decode.
     StreamDecode,
+    /// Only the start of a data stream decodes; the rest is damaged or missing.
+    Incomplete,
 }
 
 /// The result of applying a filter.

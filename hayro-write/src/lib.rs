@@ -11,7 +11,7 @@ well-documented.
 pub mod incremental;
 mod primitive;
 
-use crate::primitive::{WriteDirect, write_indirect};
+use crate::primitive::{WriteDirect, write_filters, write_indirect, write_stream};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use hayro_syntax::object;
@@ -19,6 +19,7 @@ use hayro_syntax::object::dict::keys::{
     ANNOTS, COLORSPACE, CONTENTS, CROP_BOX, EXT_G_STATE, FONT, GROUP, MEDIA_BOX, PAGE, PAGES,
     PATTERN, PROPERTIES, RESOURCES, ROTATE, SHADING, TYPE, XOBJECT,
 };
+use hayro_syntax::object::stream::DecodeFailure;
 use hayro_syntax::object::{MaybeRef, ObjRef, Object, ObjectIdentifier, Stream};
 use hayro_syntax::page::{Page, Resources, Rotation};
 use pdf_writer::{Chunk, Filter, Finish, Name, Rect, Ref};
@@ -164,7 +165,7 @@ pub enum UnreadablePart {
     Entry(String),
     /// This whole number, which reads but can't be written: it needs more than 32 bits.
     Number(String),
-    /// The data of a stream: it can't be decoded.
+    /// The data of a stream that had to be decoded: it can't be, or only its start can.
     Stream,
     /// All of it.
     Whole,
@@ -367,9 +368,18 @@ fn write_xobject(
     chunk: &mut Chunk,
     ctx: &mut ExtractionContext<'_>,
 ) -> Result<(), Unreadable> {
-    let encoded_stream = encoded_content(page, ctx.pdf)?;
+    let content = page_content(page, ctx.pdf)?;
+    let encoded_stream = match &content {
+        Content::Encoded(content) => Cow::Borrowed(content.as_slice()),
+        Content::Damaged(stream) => stream.raw_data(),
+    };
     let mut x_object = chunk.form_xobject(xobj_ref, &encoded_stream);
-    x_object.filter(Filter::FlateDecode);
+    match &content {
+        Content::Encoded(_) => {
+            x_object.filter(Filter::FlateDecode);
+        }
+        Content::Damaged(stream) => write_filters(stream, &mut x_object, ctx)?,
+    }
     x_object.bbox(convert_rect(&page.crop_box()));
     x_object.matrix(
         page.initial_transform(false)
@@ -402,9 +412,14 @@ fn write_page(
     } else {
         let stream_ref = ctx.new_ref();
 
-        chunk
-            .stream(stream_ref, &encoded_content(page, ctx.pdf)?)
-            .filter(Filter::FlateDecode);
+        match page_content(page, ctx.pdf)? {
+            Content::Encoded(content) => {
+                chunk
+                    .stream(stream_ref, &content)
+                    .filter(Filter::FlateDecode);
+            }
+            Content::Damaged(stream) => write_stream(&stream, chunk, stream_ref, ctx)?,
+        }
         ctx.cached_content_streams.insert(page_idx, stream_ref);
 
         stream_ref
@@ -455,40 +470,71 @@ fn write_dependencies(
     Ok(())
 }
 
-/// The page's content streams as one compressed stream. `Page::page_stream` leaves out what is
-/// not a stream or doesn't decode, so this reads them itself.
-fn encoded_content(page: &Page<'_>, pdf: &Pdf) -> Result<Vec<u8>, Unreadable> {
-    let content = match resolved_entry(page.raw(), CONTENTS, pdf)? {
-        None => Vec::new(),
-        Some(Object::Array(array)) => {
-            let mut content = Vec::new();
-            for (index, item) in checked_items(&array).enumerate() {
-                let Some(object) = resolve(item?, pdf)? else {
-                    continue;
-                };
-                let Object::Stream(stream) = object else {
-                    return Err(Unreadable {
-                        object: array.obj_id(),
-                        part: UnreadablePart::Item(index),
-                    });
-                };
-                content.extend_from_slice(&decoded_content(&stream)?);
-                // Streams must have at least one whitespace in-between.
-                content.push(b' ');
-            }
-            content
-        }
-        Some(Object::Stream(stream)) => decoded_content(&stream)?.into_owned(),
-        Some(_) => return Err(unreadable_entry(page.raw(), CONTENTS)),
-    };
-    Ok(deflate_encode(&content))
+/// What a page draws, for copying it.
+enum Content<'a> {
+    /// The page's content streams as one, compressed.
+    Encoded(Vec<u8>),
+    /// The page's only content stream, which is damaged. It is copied as it is, since the data
+    /// that can be decoded is not all of it.
+    Damaged(Stream<'a>),
 }
 
-fn decoded_content<'a>(stream: &Stream<'a>) -> Result<Cow<'a, [u8]>, Unreadable> {
-    stream.decoded_data().map_err(|_| Unreadable {
+/// The page's content. `Page::page_stream` leaves out what is not a stream or doesn't decode, so
+/// this reads the streams itself.
+fn page_content<'a>(page: &Page<'a>, pdf: &'a Pdf) -> Result<Content<'a>, Unreadable> {
+    let array = match resolved_entry(page.raw(), CONTENTS, pdf)? {
+        None => return Ok(Content::Encoded(deflate_encode(b""))),
+        Some(Object::Stream(stream)) => {
+            return Ok(match decoded_content(&stream)? {
+                Some(content) => Content::Encoded(deflate_encode(&content)),
+                None => Content::Damaged(stream),
+            });
+        }
+        Some(Object::Array(array)) => array,
+        Some(_) => return Err(unreadable_entry(page.raw(), CONTENTS)),
+    };
+
+    let mut streams = Vec::new();
+    for (index, item) in checked_items(&array).enumerate() {
+        match resolve(item?, pdf)? {
+            None => {}
+            Some(Object::Stream(stream)) => streams.push(stream),
+            Some(_) => {
+                return Err(Unreadable {
+                    object: array.obj_id(),
+                    part: UnreadablePart::Item(index),
+                });
+            }
+        }
+    }
+
+    let mut joined = Vec::new();
+    for stream in &streams {
+        match decoded_content(stream)? {
+            Some(content) => joined.extend_from_slice(&content),
+            None if streams.len() == 1 => return Ok(Content::Damaged(stream.clone())),
+            None => return Err(unreadable_stream(stream)),
+        }
+        // Streams must have at least one whitespace in-between.
+        joined.push(b' ');
+    }
+    Ok(Content::Encoded(deflate_encode(&joined)))
+}
+
+/// The decoded data of a content stream, `None` if only its start decodes.
+fn decoded_content<'a>(stream: &Stream<'a>) -> Result<Option<Cow<'a, [u8]>>, Unreadable> {
+    match stream.decoded_in_full() {
+        Ok(content) => Ok(Some(content)),
+        Err(DecodeFailure::Incomplete) => Ok(None),
+        Err(_) => Err(unreadable_stream(stream)),
+    }
+}
+
+fn unreadable_stream(stream: &Stream<'_>) -> Unreadable {
+    Unreadable {
         object: Some(stream.obj_id()),
         part: UnreadablePart::Stream,
-    })
+    }
 }
 
 fn deflate_encode(data: &[u8]) -> Vec<u8> {

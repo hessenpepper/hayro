@@ -3,13 +3,34 @@ pub(crate) mod flate {
     use crate::object::Dict;
     use alloc::vec::Vec;
 
+    /// The data, up to where it is damaged or cut off.
     pub(crate) fn decode(data: &[u8], params: &Dict<'_>) -> Option<Vec<u8>> {
+        decode_checked(data, params).0
+    }
+
+    /// What [`decode`] gives, and whether that is all of it: the data decodes up to its end mark.
+    pub(crate) fn decode_checked(data: &[u8], params: &Dict<'_>) -> (Option<Vec<u8>>, bool) {
+        let (decoded, end) = inflate_leniently(data);
+        (predictor::apply(decoded, params), end == End::Marked)
+    }
+
+    fn inflate_leniently(data: &[u8]) -> (Vec<u8>, End) {
         let data = zlib_body(data).unwrap_or(data);
-        // Broken encoders can refer to data before the start, which should read as zeros.
-        let decoded = inflate(data, false)
-            .or_else(|_| inflate(data, true))
-            .unwrap_or_else(|partial| partial);
-        predictor::apply(decoded, params)
+        match inflate(data, false) {
+            // Broken encoders can refer to data before the start, which should read as zeros.
+            (_, End::Damaged) => inflate(data, true),
+            inflated => inflated,
+        }
+    }
+
+    /// Where the decoded data ends.
+    #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+    enum End {
+        /// At the end mark.
+        Marked,
+        /// Where the encoded data ends, without the mark.
+        CutOff,
+        Damaged,
     }
 
     const WINDOW_SIZE: usize = 32 * 1024;
@@ -26,7 +47,7 @@ pub(crate) mod flate {
     }
 
     #[cfg(feature = "unsafe")]
-    fn inflate(mut data: &[u8], zero_window: bool) -> Result<Vec<u8>, Vec<u8>> {
+    fn inflate(mut data: &[u8], zero_window: bool) -> (Vec<u8>, End) {
         use zlib_rs::{Inflate, InflateFlush, Status};
 
         static ZEROS: [u8; WINDOW_SIZE] = [0; WINDOW_SIZE];
@@ -52,20 +73,21 @@ pub(crate) mod flate {
 
             match result {
                 Ok(Status::Ok | Status::BufError) if consumed != 0 || produced != 0 => {}
-                Ok(_) => {
+                result => {
                     out.truncate(written);
-                    return Ok(out);
-                }
-                Err(_) => {
-                    out.truncate(written);
-                    return Err(out);
+                    let end = match result {
+                        Ok(Status::StreamEnd) => End::Marked,
+                        Ok(_) => End::CutOff,
+                        Err(_) => End::Damaged,
+                    };
+                    return (out, end);
                 }
             }
         }
     }
 
     #[cfg(not(feature = "unsafe"))]
-    fn inflate(mut data: &[u8], zero_window: bool) -> Result<Vec<u8>, Vec<u8>> {
+    fn inflate(mut data: &[u8], zero_window: bool) -> (Vec<u8>, End) {
         use alloc::boxed::Box;
         use alloc::vec;
         use miniz_oxide::inflate::TINFLStatus;
@@ -95,10 +117,12 @@ pub(crate) mod flate {
                 out.truncate(written);
                 out.drain(..start);
 
-                return match status {
-                    TINFLStatus::Done | TINFLStatus::FailedCannotMakeProgress => Ok(out),
-                    _ => Err(out),
+                let end = match status {
+                    TINFLStatus::Done => End::Marked,
+                    TINFLStatus::FailedCannotMakeProgress => End::CutOff,
+                    _ => End::Damaged,
                 };
+                return (out, end);
             }
         }
     }
@@ -270,6 +294,28 @@ mod tests {
 
         let decoded = flate::decode(&input, &Dict::default()).unwrap();
         assert_eq!(decoded, b"Hello");
+    }
+
+    #[test]
+    fn flate_is_complete_up_to_its_end_mark() {
+        let is_complete = |data: &[u8]| flate::decode_checked(data, &Dict::default()).1;
+        // `Lorem Lorem`, stored in two blocks, the second the last one.
+        let blocks = b"\x00\x06\x00\xf9\xffLorem \x01\x05\x00\xfa\xffLorem";
+        assert!(is_complete(blocks));
+        let zlib = [b"\x78\x9c".as_slice(), blocks].concat();
+        assert!(is_complete(&zlib));
+
+        let mut damaged = *blocks;
+        damaged[14] = 0;
+        for (data, decoded) in [
+            (&blocks[..19], b"Lorem Lor".as_slice()),
+            (&blocks[..11], b"Lorem "),
+            (&damaged, b"Lorem "),
+            (b"", b""),
+        ] {
+            assert!(!is_complete(data));
+            assert_eq!(flate::decode(data, &Dict::default()).unwrap(), decoded);
+        }
     }
 
     #[test]

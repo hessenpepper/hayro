@@ -61,6 +61,25 @@ impl Filter {
         }
     }
 
+    /// [`Filter::apply`], but fails if Flate data is damaged or cut off, where that gives the
+    /// data up to there.
+    pub(crate) fn apply_in_full(
+        &self,
+        data: &[u8],
+        params: &Dict<'_>,
+        image_params: &ImageDecodeParams,
+    ) -> Result<FilterResult<'static>, DecodeFailure> {
+        if *self != Self::FlateDecode {
+            return self.apply(data, params, image_params);
+        }
+
+        match lzw_flate::flate::decode_checked(data, params) {
+            (Some(decoded), true) => Ok(FilterResult::from_data(decoded)),
+            (Some(_), false) => Err(DecodeFailure::Incomplete),
+            (None, _) => Err(DecodeFailure::StreamDecode),
+        }
+    }
+
     pub(crate) fn apply(
         &self,
         data: &[u8],
