@@ -1,9 +1,9 @@
-// Model-Written: claude-opus-5-5 (high effort, sp-worker-high) -- designed and written, 2026-11-21.
 //! The display list (`signalpath` branch): a replay draws exactly what rendering the same
 //! region directly draws, pixel for pixel, for a whole page and for an offset tile.
 
+use crate::fonts::interpreter_settings;
 use crate::harness::runner::{Outcome, Test};
-use crate::{interpreter_settings, try_load_pdf};
+use crate::render::try_load_pdf;
 use hayro::hayro_interpret::util::RectExt;
 use hayro::kurbo::{Affine, Rect};
 use hayro::vello_cpu::color::palette::css::WHITE;

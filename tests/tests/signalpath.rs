@@ -1,14 +1,13 @@
-// Model-Written: claude-opus-5-5 (high effort, sp-worker-high) -- designed and written, 2026-11-21.
 //! Tests of the `signalpath` branch's own changes to the interpreter, rendered or read
 //! through a device as an application sees them.
 
+use crate::fonts::interpreter_settings;
 use crate::harness::runner::Test;
-use crate::interpreter_settings;
 use hayro::hayro_interpret::font::{DescriptorMetrics, Glyph, GlyphRun};
 use hayro::hayro_interpret::util::RectExt;
 use hayro::hayro_interpret::{
-    BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
-    InterpreterCache, SoftMask, interpret_page,
+    ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps, InterpreterCache,
+    TransparencyGroup, interpret_page,
 };
 use hayro::kurbo::{Affine, BezPath, Rect};
 use hayro::render_region;
@@ -117,15 +116,7 @@ struct MetricsDevice {
 impl<'a> Device<'a> for MetricsDevice {
     fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
     fn push_clip_path(&mut self, _: &ClipPath) {}
-    fn push_transparency_group(
-        &mut self,
-        _: f32,
-        _: Option<SoftMask<'a>>,
-        _: BlendMode,
-        _: bool,
-        _: bool,
-    ) {
-    }
+    fn push_transparency_group(&mut self, _: TransparencyGroup<'a>) {}
     fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, _: DrawProps<'a>, _: &DrawMode) {
         let metrics = run
             .glyphs()

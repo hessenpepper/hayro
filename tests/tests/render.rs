@@ -193,7 +193,7 @@ fn render_svg(pdf: &Pdf, name: &str, range: Option<RangeInclusive<usize>>) -> Ve
         .collect()
 }
 
-fn try_load_pdf(path: &str, password: &str) -> Result<Pdf, String> {
+pub(crate) fn try_load_pdf(path: &str, password: &str) -> Result<Pdf, String> {
     let content = std::fs::read(WORKSPACE_PATH.join(path))
         .map_err(|err| format!("couldn't read {path}: {err}"))?;
     Pdf::new_with_password(content, password)
