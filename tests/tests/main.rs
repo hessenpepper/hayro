@@ -26,16 +26,18 @@ fn main() {
     let args = args::init();
     let (tests, ignored) = collect(args);
 
+    // A renamed or unregistered test must not look like one that passed.
+    let unmatched = args.unmatched(tests.iter().map(|test| test.name.as_str()));
+    if !unmatched.is_empty() {
+        eprintln!("error: no tests match {}", unmatched.join(", "));
+        std::process::exit(1);
+    }
+
     if args.list {
         for test in &tests {
             println!("{}", test.name);
         }
         eprintln!("{} tests", ui::count(tests.len()));
-        return;
-    }
-
-    if tests.is_empty() {
-        eprintln!("no tests match the given filters");
         return;
     }
 

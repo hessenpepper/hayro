@@ -19,13 +19,26 @@ impl Args {
             return true;
         }
 
-        self.filters.iter().any(|filter| {
-            if self.exact {
-                name == filter
-            } else {
-                name.contains(filter.as_str())
-            }
-        })
+        self.filters
+            .iter()
+            .any(|filter| self.filter_matches(filter, name))
+    }
+
+    /// The filters that match none of `names`.
+    pub(crate) fn unmatched<'n>(&self, names: impl Iterator<Item = &'n str> + Clone) -> Vec<&str> {
+        self.filters
+            .iter()
+            .map(String::as_str)
+            .filter(|filter| !names.clone().any(|name| self.filter_matches(filter, name)))
+            .collect()
+    }
+
+    fn filter_matches(&self, filter: &str, name: &str) -> bool {
+        if self.exact {
+            name == filter
+        } else {
+            name.contains(filter)
+        }
     }
 }
 
@@ -35,6 +48,7 @@ const USAGE: &str = "\
 Usage: cargo test -p hayro-tests --release -- [OPTIONS] [FILTER]...
 
 Runs every test whose name contains one of the filters (all tests if none are given).
+A filter that matches no test is an error.
 
 Options:
       --exact        Only run tests whose name matches a filter exactly
