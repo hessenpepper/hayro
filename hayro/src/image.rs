@@ -540,7 +540,6 @@ const fn div_255(value: u16) -> u16 {
     (value + 255) >> 8
 }
 
-// Model-Written: Claude Opus 5.5 (claude-opus-5-5), 2026-09-25; last changed by claude-opus-5-5 (high effort, sp-worker-high), 2026-11-21.
 /// An image decoded once, at full resolution, for a display list (`display_list.rs`).
 #[derive(Clone)]
 pub(crate) enum DecodedImage {
@@ -603,7 +602,7 @@ impl Renderer<'_> {
                 let (sx, sy) = image.scale_factors();
                 transform *= Affine::scale_non_uniform(sx as f64, sy as f64);
                 self.ctx.set_transform(transform);
-                self.draw_image(image.clone(), alpha.clone());
+                self.draw_raster(image.clone(), alpha.clone());
             }
             DecodedImage::StencilColor { mask, rgba } => {
                 transform *= Affine::scale_non_uniform(
@@ -625,15 +624,7 @@ impl Renderer<'_> {
                 }
                 let old_rule = *self.ctx.fill_rule();
                 self.ctx.set_fill_rule(Fill::NonZero);
-                self.draw_image(
-                    RenderImageData::Solid(SolidColorImage {
-                        color: [rgba[0], rgba[1], rgba[2]],
-                        width: mask.width,
-                        height: mask.height,
-                        interpolate: mask.interpolate,
-                    }),
-                    Some(mask.clone()),
-                );
+                self.draw_colored_alpha([rgba[0], rgba[1], rgba[2]], mask.clone());
                 if push_layer {
                     self.ctx.pop_layer();
                 }
@@ -641,6 +632,6 @@ impl Renderer<'_> {
             }
         }
         self.ctx
-            .set_aliasing_threshold(self.global.aliasing_threshold);
+            .set_aliasing_threshold(self.global.settings.aliasing_threshold);
     }
 }

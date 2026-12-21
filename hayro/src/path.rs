@@ -190,10 +190,6 @@ impl Renderer<'_> {
         match draw_mode {
             DrawMode::Fill(f) => self.fill_path_rgba(path, transform, rgba, blend, *f),
             DrawMode::Stroke(s) => self.stroke_path_rgba(path, transform, rgba, blend, s),
-            DrawMode::FillAndStroke(f, s) => {
-                self.fill_path_rgba(path, transform, rgba, blend, *f);
-                self.stroke_path_rgba(path, transform, rgba, blend, s);
-            }
             DrawMode::Invisible => {}
         }
     }
@@ -214,11 +210,6 @@ impl Renderer<'_> {
                 self.ctx.fill_rect(rect);
             }
             DrawMode::Stroke(s) => {
-                let path = rect.to_path(0.1);
-                self.stroke_path_rgba(&path, transform, rgba, blend, s);
-            }
-            DrawMode::FillAndStroke(fill_rule, s) => {
-                self.draw_rect_rgba(rect, transform, rgba, blend, &DrawMode::Fill(*fill_rule));
                 let path = rect.to_path(0.1);
                 self.stroke_path_rgba(&path, transform, rgba, blend, s);
             }

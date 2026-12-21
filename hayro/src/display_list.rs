@@ -1,4 +1,3 @@
-// Model-Written: Claude Opus 5.5 (claude-opus-5-5), 2026-09-25; changed by claude-opus-5-5 (medium effort, orchestrator), 2026-10-22: upstream merge; last changed by claude-opus-5-5 (high effort, sp-worker-high), 2026-11-21.
 //! A display list (Signal Path's `signalpath` branch; not upstream hayro).
 //!
 //! [`render`](crate::render) interprets the whole page again for every call and draws every
@@ -23,14 +22,14 @@
 //! replays render the region directly instead. That is always correct, only slower.
 
 use crate::image::{Decoded, DecodedImage};
-use crate::path::{max_factor, stroke_extent};
-use crate::{GlobalState, RenderCache, RenderSettings, Renderer};
+use crate::path::stroke_extent;
+use crate::{GlobalState, RenderCache, RenderSettings, Renderer, max_scale};
 use hayro_interpret::font::Glyph;
 use hayro_interpret::hayro_syntax::page::Page;
 use hayro_interpret::util::RectExt;
 use hayro_interpret::{
     BlendMode, CacheKey, ClipPath, Context, Device, DrawMode, DrawProps, FillRule, Image,
-    ImageDrawProps, InterpreterSettings, Paint, SoftMask, interpret_page,
+    ImageDrawProps, InterpreterSettings, Paint, TransparencyGroup, interpret_page,
 };
 use kurbo::{Affine, BezPath, Rect, Shape};
 use rustc_hash::FxHashMap;
@@ -52,9 +51,31 @@ enum Item {
     PushClip(ClipPath),
     PushClipRect(Rect),
     PopClip,
-    /// Opacity, blend mode, isolated, knockout.
-    PushGroup(f32, BlendMode, bool, bool),
+    PushGroup(Group),
     PopGroup,
+}
+
+/// A transparency group without a soft mask. The whole of the interpreter's
+/// [`TransparencyGroup`] is kept, though the renderer uses neither `isolated` nor `knockout`:
+/// if it comes to, a replay already passes on what a direct render is given.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Group {
+    opacity: f32,
+    blend_mode: BlendMode,
+    isolated: bool,
+    knockout: bool,
+}
+
+impl From<Group> for TransparencyGroup<'_> {
+    fn from(group: Group) -> Self {
+        Self {
+            opacity: group.opacity,
+            soft_mask: None,
+            blend_mode: group.blend_mode,
+            isolated: group.isolated,
+            knockout: group.knockout,
+        }
+    }
 }
 
 /// The renderer settings of every [`DisplayList::replay`] and every [`render_region`]; see the
@@ -168,7 +189,7 @@ impl DisplayList {
         // The region in the recording's space; each item's test widens it by the item's
         // `replay_reach`, converted at the most recording units a pixel spans.
         let inverse = transform.inverse();
-        let units_per_px = f64::from(max_factor(&inverse));
+        let units_per_px = max_scale(&inverse);
         let view = inverse.transform_rect_bbox(Rect::new(0.0, 0.0, width as f64, height as f64));
         let cache = RenderCache::new();
         let global = GlobalState::new(&cache, &region_settings());
@@ -217,15 +238,8 @@ impl DisplayList {
                 }
                 Item::PushClipRect(r) => device.push_clip_rect(&transform.transform_rect_bbox(*r)),
                 Item::PopClip => device.pop_clip(),
-                Item::PushGroup(o, b, isolated, knockout) => {
-                    Device::push_transparency_group(
-                        &mut device,
-                        *o,
-                        None,
-                        *b,
-                        *isolated,
-                        *knockout,
-                    );
+                Item::PushGroup(group) => {
+                    Device::push_transparency_group(&mut device, (*group).into());
                 }
                 Item::PopGroup => device.pop_transparency_group(),
             }
@@ -336,15 +350,8 @@ impl<'a> Device<'a> for Cancellable<'_, '_, '_> {
     fn push_clip_rect(&mut self, r: &Rect) {
         Device::push_clip_rect(self.inner, r);
     }
-    fn push_transparency_group(
-        &mut self,
-        o: f32,
-        m: Option<SoftMask<'a>>,
-        b: BlendMode,
-        isolated: bool,
-        knockout: bool,
-    ) {
-        Device::push_transparency_group(self.inner, o, m, b, isolated, knockout);
+    fn push_transparency_group(&mut self, group: TransparencyGroup<'a>) {
+        Device::push_transparency_group(self.inner, group);
     }
     fn draw_glyph_run(
         &mut self,
@@ -412,8 +419,8 @@ impl Recorder {
 /// can paint: a stroke's reach (`stroke_extent`) plus one unit, or one unit for a fill.
 fn pad(t: &Affine, mode: &DrawMode) -> f64 {
     match mode {
-        DrawMode::Stroke(s) | DrawMode::FillAndStroke(_, s) => {
-            let width = s.line_width as f64 * f64::from(max_factor(t));
+        DrawMode::Stroke(s) => {
+            let width = s.line_width as f64 * max_scale(t);
             stroke_extent(width, s.miter_limit as f64) + 1.0
         }
         _ => 1.0,
@@ -430,9 +437,7 @@ fn replay_reach(item: &Item) -> f64 {
         _ => return 2.0,
     };
     match mode {
-        DrawMode::Stroke(s) | DrawMode::FillAndStroke(_, s) => {
-            2.0 + stroke_extent(1.0, s.miter_limit as f64)
-        }
+        DrawMode::Stroke(s) => 2.0 + stroke_extent(1.0, s.miter_limit as f64),
         _ => 2.0,
     }
 }
@@ -485,18 +490,24 @@ impl<'a> Device<'a> for Recorder {
         self.push(Item::PushClipRect(*r), EVERYWHERE);
     }
 
-    fn push_transparency_group(
-        &mut self,
-        o: f32,
-        m: Option<SoftMask<'a>>,
-        b: BlendMode,
-        isolated: bool,
-        knockout: bool,
-    ) {
-        if m.is_some() {
+    fn push_transparency_group(&mut self, group: TransparencyGroup<'a>) {
+        let TransparencyGroup {
+            opacity,
+            soft_mask,
+            blend_mode,
+            isolated,
+            knockout,
+        } = group;
+        if soft_mask.is_some() {
             self.unsupported("a group with a soft mask");
         }
-        self.push(Item::PushGroup(o, b, isolated, knockout), EVERYWHERE);
+        let group = Group {
+            opacity,
+            blend_mode,
+            isolated,
+            knockout,
+        };
+        self.push(Item::PushGroup(group), EVERYWHERE);
     }
 
     fn draw_glyph_run(

@@ -60,7 +60,6 @@ use vello_cpu::{Mask, Pixmap, RenderContext, peniko};
 
 mod clip;
 mod display_list;
-// Model-Written: Claude Opus 5.5 (claude-opus-5-5), 2026-09-25
 pub use display_list::{DisplayList, render_region};
 mod glyph;
 mod glyph_cache;
@@ -378,7 +377,6 @@ fn convert_blend_mode(blend_mode: BlendMode) -> peniko::BlendMode {
     peniko::BlendMode::new(mix, Compose::SrcOver)
 }
 
-// Model-Written: Claude Opus 5.5 (claude-opus-5-5), 2026-09-25
 // Display-list replay (display_list.rs): what `apply_draw_props` and `set_paint` do for a
 // plain colour with no soft mask, from values the list owns instead of a `DrawProps`.
 impl Renderer<'_> {
