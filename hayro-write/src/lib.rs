@@ -33,7 +33,9 @@ pub use pdf_writer;
 pub use pdf_writer::Settings as ChunkSettings;
 
 /// Apply the extraction queries to the given PDF and return the results. An array item or a
-/// dictionary value that can't be read, in anything the queries copy, fails the whole extraction.
+/// dictionary value that can't be read, or a reference to an object that can't be, in anything
+/// the queries copy, fails the whole extraction. A reference to an object the file doesn't have is
+/// copied as null.
 pub fn extract(
     pdf: &Pdf,
     new_ref: &mut dyn FnMut() -> Ref,
@@ -144,16 +146,20 @@ pub enum UnreadablePart {
     Item(usize),
     /// The value of a dictionary's entry with this key.
     Entry(String),
+    /// All of it.
+    Whole,
 }
 
 impl fmt::Display for Unreadable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.part {
-            UnreadablePart::Item(index) => write!(f, "item {} of an array", index + 1)?,
-            UnreadablePart::Entry(key) => write!(f, "the value of /{key}")?,
+            UnreadablePart::Item(index) => write!(f, "item {} of an array in ", index + 1)?,
+            UnreadablePart::Entry(key) => write!(f, "the value of /{key} in ")?,
+            UnreadablePart::Whole => {}
         }
-        if let Some(object) = self.object {
-            write!(f, " in object {} {}", object.obj_number, object.gen_number)?;
+        match self.object {
+            Some(id) => write!(f, "object {} {}", id.obj_number, id.gen_number)?,
+            None => f.write_str("a direct object")?,
         }
         f.write_str(" can't be read")
     }
@@ -215,7 +221,7 @@ fn check_attributes(page: &Page<'_>, pdf: &Pdf) -> Result<(), Unreadable> {
             match value {
                 Object::Array(array) => {
                     for item in checked_items(&array) {
-                        item?;
+                        resolve(item?, pdf)?;
                     }
                 }
                 Object::Dict(resources) if key == RESOURCES => {
@@ -237,16 +243,35 @@ fn resolved_entry<'a>(
     key: &[u8],
     pdf: &'a Pdf,
 ) -> Result<Option<Object<'a>>, Unreadable> {
-    Ok(checked_entry(dict, key)?.and_then(|value| resolve(value, pdf)))
+    match checked_entry(dict, key)? {
+        Some(value) => resolve(value, pdf),
+        None => Ok(None),
+    }
 }
 
 /// The object `value` is or refers to, `None` if that is null.
-fn resolve<'a>(value: MaybeRef<Object<'a>>, pdf: &'a Pdf) -> Option<Object<'a>> {
+fn resolve<'a>(
+    value: MaybeRef<Object<'a>>,
+    pdf: &'a Pdf,
+) -> Result<Option<Object<'a>>, Unreadable> {
     let object = match value {
-        MaybeRef::Ref(r) => pdf.xref().get(r.into())?,
-        MaybeRef::NotRef(object) => object,
+        MaybeRef::Ref(r) => referenced(r, pdf)?,
+        MaybeRef::NotRef(object) => Some(object),
     };
-    (!matches!(object, Object::Null(_))).then_some(object)
+    Ok(object.filter(|object| !matches!(object, Object::Null(_))))
+}
+
+/// The object `ref_` refers to, `None` if the file doesn't have it.
+fn referenced(ref_: ObjRef, pdf: &Pdf) -> Result<Option<Object<'_>>, Unreadable> {
+    let id = ref_.into();
+    let object = pdf.xref().get(id);
+    if object.is_none() && pdf.xref().is_unreadable(id) {
+        return Err(Unreadable {
+            object: Some(id),
+            part: UnreadablePart::Whole,
+        });
+    }
+    Ok(object)
 }
 
 struct ExtractionContext<'a> {
@@ -260,14 +285,15 @@ struct ExtractionContext<'a> {
 }
 
 impl<'a> ExtractionContext<'a> {
-    fn map_ref(&mut self, ref_: ObjRef) -> Option<Ref> {
+    /// The new reference for `ref_`, `None` if it is to be null.
+    fn map_ref(&mut self, ref_: ObjRef) -> Result<Option<Ref>, Unreadable> {
         if let Some(mapped) = self.ref_map.get(&ref_) {
-            return *mapped;
+            return Ok(*mapped);
         }
 
         // Pages are written anew, so copying an original page (an annotation's `/P`, a link's
         // target) would pull the whole original page tree into the output.
-        let copied = match self.pdf.xref().get::<Object<'_>>(ref_.into()) {
+        let copied = match referenced(ref_, self.pdf)? {
             Some(Object::Dict(dict)) => !matches!(
                 dict.get::<object::Name<'_>>(TYPE).as_deref(),
                 Some(PAGE | PAGES)
@@ -281,7 +307,7 @@ impl<'a> ExtractionContext<'a> {
             self.to_visit_refs.push(ref_);
         }
 
-        mapped
+        Ok(mapped)
     }
 
     fn new(new_ref: &'a mut dyn FnMut() -> Ref, pdf: &'a Pdf) -> Self {
@@ -308,7 +334,7 @@ fn write_xobject(
     chunk: &mut Chunk,
     ctx: &mut ExtractionContext<'_>,
 ) -> Result<(), Unreadable> {
-    let encoded_stream = encoded_content(page)?;
+    let encoded_stream = encoded_content(page, ctx.pdf)?;
     let mut x_object = chunk.form_xobject(xobj_ref, &encoded_stream);
     x_object.filter(Filter::FlateDecode);
     x_object.bbox(convert_rect(&page.crop_box()));
@@ -344,7 +370,7 @@ fn write_page(
         let stream_ref = ctx.new_ref();
 
         chunk
-            .stream(stream_ref, &encoded_content(page)?)
+            .stream(stream_ref, &encoded_content(page, ctx.pdf)?)
             .filter(Filter::FlateDecode);
         ctx.cached_content_streams.insert(page_idx, stream_ref);
 
@@ -386,8 +412,8 @@ fn write_dependencies(
     ctx: &mut ExtractionContext<'_>,
 ) -> Result<(), Unreadable> {
     while let Some(ref_) = ctx.to_visit_refs.pop() {
-        if let Some(object) = ctx.pdf.xref().get::<Object<'_>>(ref_.into())
-            && let Some(new_ref) = ctx.map_ref(ref_)
+        if let Some(object) = referenced(ref_, ctx.pdf)?
+            && let Some(new_ref) = ctx.map_ref(ref_)?
         {
             write_indirect(&object, chunk, new_ref, ctx)?;
         }
@@ -397,8 +423,8 @@ fn write_dependencies(
 
 /// The page's content streams as one compressed stream. `Page::page_stream` ends at a `/Contents`
 /// item that can't be read, so the array is checked first.
-fn encoded_content(page: &Page<'_>) -> Result<Vec<u8>, Unreadable> {
-    checked_entry(page.raw(), CONTENTS)?;
+fn encoded_content(page: &Page<'_>, pdf: &Pdf) -> Result<Vec<u8>, Unreadable> {
+    resolved_entry(page.raw(), CONTENTS, pdf)?;
     if let Some(array) = page.raw().get::<object::Array<'_>>(CONTENTS) {
         for item in checked_items(&array) {
             item?;

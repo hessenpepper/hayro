@@ -1,4 +1,4 @@
-use crate::{ExtractionContext, Unreadable, checked_entries, checked_entry, checked_items};
+use crate::{ExtractionContext, Unreadable, checked_entries, checked_items, resolved_entry};
 use hayro_syntax::Filter;
 use hayro_syntax::object;
 use hayro_syntax::object::dict::keys::{
@@ -24,7 +24,7 @@ impl WriteDirect for object::ObjRef {
         ctx: &mut ExtractionContext<'_>,
     ) -> Result<(), Unreadable> {
         // A ref to a missing object would dangle in the output chunk, so write null instead.
-        match ctx.map_ref(*self) {
+        match ctx.map_ref(*self)? {
             Some(mapped_ref) => obj.primitive(mapped_ref),
             None => obj.primitive(pdf_writer::Null),
         }
@@ -166,7 +166,7 @@ fn write_stream(
 
     for (key, sources) in [(FILTER, &[FILTER][..]), (DECODE_PARMS, &[DECODE_PARMS, DP])] {
         for source in sources {
-            checked_entry(dict, source)?;
+            resolved_entry(dict, source, ctx.pdf)?;
         }
         let rest: Vec<_> = sources
             .iter()

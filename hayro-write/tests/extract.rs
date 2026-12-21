@@ -274,6 +274,13 @@ fn one_page(root: &str, page: &str, rest: &[&str]) -> Pdf {
     pdf(&objects)
 }
 
+fn unreadable_object(object: u32) -> Unreadable {
+    Unreadable {
+        object: Some(ObjectIdentifier::new(object, 0)),
+        part: UnreadablePart::Whole,
+    }
+}
+
 fn unreadable_entry(object: u32, key: &str) -> Unreadable {
     Unreadable {
         object: Some(ObjectIdentifier::new(object, 0)),
@@ -361,5 +368,55 @@ fn a_page_with_an_unreadable_attribute_is_refused_for_both_queries() {
             &[],
         );
         assert!(refusal(&own, query).is_ok());
+    }
+}
+
+/// A reference to an object the file has but that can't be read fails the extraction. One to an
+/// object the file doesn't have is null, also when it is the same reference.
+#[test]
+fn a_reference_to_an_unreadable_object_is_refused() {
+    let page = ExtractionQuery::Page(0);
+    for body in ["[1.2.3 4]", "<< /A 1.2.3 >>", "--1"] {
+        assert_eq!(
+            refusal(&two_pages("[5 0 R]", &[body]), page),
+            Err(unreadable_object(5)),
+            "{body}"
+        );
+        let through = two_pages("[5 0 R]", &["<< /Subtype /Square /AP 6 0 R >>", body]);
+        assert_eq!(refusal(&through, page), Err(unreadable_object(6)), "{body}");
+    }
+    assert_eq!(unreadable_object(5).to_string(), "object 5 0 can't be read");
+
+    // Absent, of another generation, and an object that is null itself or empty.
+    let copied = refusal(&two_pages("[99 0 R 5 1 R]", &["1"]), page).unwrap();
+    assert!(copied.contains("[null null]"), "{copied}");
+    for null in ["null", ""] {
+        assert!(refusal(&two_pages("[5 0 R]", &[null]), page).is_ok());
+    }
+}
+
+#[test]
+fn a_page_that_refers_to_an_unreadable_object_is_refused_for_both_queries() {
+    for query in [ExtractionQuery::Page(0), ExtractionQuery::XObject(0)] {
+        for entry in [
+            "/Resources 4 0 R",
+            "/Resources << /Font 4 0 R >>",
+            "/MediaBox 4 0 R",
+            "/MediaBox [0 0 4 0 R 9]",
+            "/CropBox 4 0 R",
+            "/Rotate 4 0 R",
+            "/Group 4 0 R",
+            "/Contents 4 0 R",
+        ] {
+            assert_eq!(
+                refusal(&one_page("", entry, &["[1.2.3 4]"]), query),
+                Err(unreadable_object(4)),
+                "{entry}"
+            );
+            assert!(
+                refusal(&one_page("", entry, &["null"]), query).is_ok(),
+                "{entry}"
+            );
+        }
     }
 }

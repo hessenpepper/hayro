@@ -51,6 +51,20 @@ impl XRef {
         self.get_with(id, &ctx)
     }
 
+    /// Whether the file has an object with this identifier, but it can't be read. An object the
+    /// file doesn't have is null instead (ISO 32000-1 7.3.10).
+    pub fn is_unreadable(&self, id: ObjectIdentifier) -> bool {
+        // A failed read may rebuild the table, so ask whether it has the object afterwards.
+        self.get::<Object<'_>>(id).is_none() && self.contains(id)
+    }
+
+    fn contains(&self, id: ObjectIdentifier) -> bool {
+        match &self.0 {
+            Inner::Dummy => false,
+            Inner::Some(r) => r.map.get().xref_map.contains_key(&id),
+        }
+    }
+
     /// Return the object ID of the root dictionary.
     pub fn root_id(&self) -> ObjectIdentifier {
         self.trailer_data().root_ref
@@ -71,7 +85,11 @@ impl XRef {
     pub(crate) fn len(&self) -> usize {
         match &self.0 {
             Inner::Dummy => 0,
-            Inner::Some(r) => r.map.get().xref_map.len(),
+            Inner::Some(r) => {
+                let locked = r.map.get();
+                let readable = |entry: &&EntryType| **entry != EntryType::Unreadable;
+                locked.xref_map.values().filter(readable).count()
+            }
         }
     }
 
@@ -109,6 +127,7 @@ impl XRef {
                                     (usize::MAX, 0)
                                 }
                             }
+                            EntryType::Unreadable => (usize::MAX, 0),
                         };
 
                         (*id, offset)
@@ -227,6 +246,7 @@ impl XRef {
 
                 self.repair_and_get(id, caller_ctx, was_repaired)
             }
+            EntryType::Unreadable => None,
         }
     }
 
@@ -368,7 +388,10 @@ impl XRef {
             return;
         }
 
-        let (xref_map, _) = fallback_xref_map(r.data.get(), &r.password);
+        let (mut xref_map, _) = fallback_xref_map(r.data.get(), &r.password);
+        for id in locked.xref_map.keys() {
+            xref_map.entry(*id).or_insert(EntryType::Unreadable);
+        }
         locked.xref_map = xref_map;
         locked.repaired = true;
     }
@@ -525,6 +548,9 @@ struct MapRepr {
 enum EntryType {
     Normal(usize),
     ObjStream(u32, u32),
+    /// The object is there but can't be read, or the file's own table lists it but it can't be
+    /// found.
+    Unreadable,
 }
 
 fn find_last_xref_pos(data: &[u8]) -> Option<usize> {
@@ -613,6 +639,8 @@ fn fallback_xref_map_inner<'a>(
                     xref_map.insert(obj_id, EntryType::Normal(cur_pos));
                     last_obj_num = Some(obj_id);
                     dummy_ctx.set_obj_number(obj_id);
+                } else {
+                    xref_map.entry(obj_id).or_insert(EntryType::Unreadable);
                 }
             } else {
                 r.forward_while(|b| !is_white_space_character(b));
@@ -649,11 +677,12 @@ fn fallback_xref_map_inner<'a>(
                             && let Some(obj_stream) = ObjectStream::new(&stream)
                         {
                             for (idx, (obj_num, range)) in obj_stream.members.iter().enumerate() {
+                                let id = ObjectIdentifier::new(*obj_num, 0);
                                 if range.is_none() {
+                                    xref_map.entry(id).or_insert(EntryType::Unreadable);
                                     continue;
                                 }
 
-                                let id = ObjectIdentifier::new(*obj_num, 0);
                                 if xref_map
                                     .get(&id)
                                     .is_none_or(|e| !matches!(e, &EntryType::Normal(_)))
@@ -1115,6 +1144,49 @@ mod tests {
         assert!(objects.get::<Object<'_>>(1, &ctx).is_none());
         assert!(objects.get::<Object<'_>>(2, &ctx).is_none());
         assert_eq!(objects.get::<u32>(3, &ctx), Some(42));
+    }
+
+    /// An object that is there but can't be read, one the table lists but the file doesn't have,
+    /// and a bad member of an object stream are unreadable. One the file says nothing of, null
+    /// and empty ones are not. The first read of a broken object rebuilds the table. A file
+    /// without a table can't tell that object 9 was lost.
+    #[test]
+    fn unreadable_objects_are_told_from_absent_ones() {
+        let mut pdf = String::from("%PDF-1.7\n");
+        let mut entries = String::new();
+        for (n, body) in [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] >>",
+            "[1.2.3 4]",
+            "--1",
+            "null",
+            "",
+            "<< /Type /ObjStm /N 2 /First 10 /Length 11 >>\nstream\n10 0 11 1 7\nendstream",
+        ]
+        .iter()
+        .enumerate()
+        {
+            entries += &format!("{:010} 00000 n \n", pdf.len());
+            pdf += &format!("{} 0 obj\n{body}\nendobj\n", n + 1);
+        }
+        let xref = pdf.len();
+        let table = format!(
+            "xref\n0 10\n0000000000 65535 f \n{entries}0000000015 00000 n \n\
+             trailer\n<< /Size 10 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+        );
+        let unreadable = |data: &str| {
+            let pdf = crate::Pdf::new(data.as_bytes().to_vec()).unwrap();
+            (0..14)
+                .filter(|n| pdf.xref().is_unreadable(ObjectIdentifier::new(*n, 0)))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(unreadable(&(pdf.clone() + &table)), [4, 5, 9, 11]);
+        assert_eq!(
+            unreadable(&(pdf + "trailer\n<< /Root 1 0 R >>\n")),
+            [4, 5, 11]
+        );
     }
 
     #[test]
