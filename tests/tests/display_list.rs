@@ -78,6 +78,9 @@ pub(crate) fn tests() -> Vec<Test> {
                 transparency_groups_match,
             ),
             Test::new("display_list::images", vec![], || generated(images(), &[])),
+            Test::new("display_list::stroked_text_and_even_odd", vec![], || {
+                generated(stroked_text_and_even_odd(), &[])
+            }),
             Test::unit("display_list::fallbacks", fallbacks),
             Test::unit("display_list::canceling", canceling),
             Test::unit("display_list::concurrent_replays", concurrent_replays),
@@ -338,6 +341,30 @@ fn images() -> Vec<u8> {
                 48,
             ),
         ],
+    )
+}
+
+/// Text stroked, and filled then stroked, with a line thinner than the least width text is
+/// stroked at and with a thick one; and stars whose middles the even-odd rule leaves empty
+/// and the non-zero rule doesn't, filled, filled and stroked, and as a clip.
+fn stroked_text_and_even_odd() -> Vec<u8> {
+    let star = |x: i32, y: i32| {
+        let points = [(30, 60), (48, 5), (1, 39), (59, 39), (12, 5)];
+        let [first, rest @ ..] = points.map(|(px, py)| format!("{} {}", x + px, y + py));
+        format!("{first} m {} l h", rest.join(" l "))
+    };
+    page_with(
+        "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>",
+        &format!(
+            "0.1 0.2 0.7 RG 0.9 0.6 0.1 rg BT /F 40 Tf \
+             1 Tr 0.05 w 5 160 Td (Rag) Tj 3 w 95 0 Td (Rag) Tj \
+             2 Tr 0.05 w -95 -45 Td (Bow) Tj 3 w 95 0 Td (Bow) Tj ET \
+             1 w {} f* {} B* q {} W* n 0 0.5 0.3 rg 130 0 70 80 re f Q",
+            star(5, 10),
+            star(68, 10),
+            star(135, 10)
+        ),
+        &[],
     )
 }
 
