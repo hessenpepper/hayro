@@ -14,54 +14,6 @@ use crate::content::macros::{op_all, op_impl, op0, op1, op2, op3, op4, op6};
 
 include!("ops_generated.rs");
 
-fn parse_named_color<'b, 'a>(
-    objects: &'b [Object<'a>],
-) -> Option<(
-    SmallVec<[Number; INLINE_COLOR_COMPONENTS]>,
-    Option<&'b Name<'a>>,
-)> {
-    let mut nums = smallvec![];
-    let mut name = None;
-
-    for o in objects {
-        match o {
-            Object::Number(n) => nums.push(*n),
-            Object::Name(n) => name = Some(n),
-            _ => {
-                return None;
-            }
-        }
-    }
-
-    Some((nums, name))
-}
-
-fn fmt_named_color(
-    f: &mut Formatter<'_>,
-    operator: &str,
-    numbers: &[Number],
-    name: Option<&Name<'_>>,
-) -> core::fmt::Result {
-    f.write_str(operator)?;
-    if !numbers.is_empty() || name.is_some() {
-        f.write_str("(")?;
-        for (index, number) in numbers.iter().enumerate() {
-            if index > 0 {
-                f.write_str(" ")?;
-            }
-            Display::fmt(number, f)?;
-        }
-        if let Some(name) = name {
-            if !numbers.is_empty() {
-                f.write_str(" ")?;
-            }
-            Display::fmt(name, f)?;
-        }
-        f.write_str(")")?;
-    }
-    Ok(())
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct StrokeColorNamed<'b, 'a>(
     pub SmallVec<[Number; INLINE_COLOR_COMPONENTS]>,
@@ -106,13 +58,61 @@ op_impl!(
     }
 );
 
+fn fmt_named_color(
+    f: &mut Formatter<'_>,
+    operator: &str,
+    numbers: &[Number],
+    name: Option<&Name<'_>>,
+) -> core::fmt::Result {
+    f.write_str(operator)?;
+    if !numbers.is_empty() || name.is_some() {
+        f.write_str("(")?;
+        for (index, number) in numbers.iter().enumerate() {
+            if index > 0 {
+                f.write_str(" ")?;
+            }
+            Display::fmt(number, f)?;
+        }
+        if let Some(name) = name {
+            if !numbers.is_empty() {
+                f.write_str(" ")?;
+            }
+            Display::fmt(name, f)?;
+        }
+        f.write_str(")")?;
+    }
+    Ok(())
+}
+
+fn parse_named_color<'b, 'a>(
+    objects: &'b [Object<'a>],
+) -> Option<(
+    SmallVec<[Number; INLINE_COLOR_COMPONENTS]>,
+    Option<&'b Name<'a>>,
+)> {
+    let mut nums = smallvec![];
+    let mut name = None;
+
+    for o in objects {
+        match o {
+            Object::Number(n) => nums.push(*n),
+            Object::Name(n) => name = Some(n),
+            _ => {
+                return None;
+            }
+        }
+    }
+
+    Some((nums, name))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::content::TypedIter;
     use crate::content::ops::{
         BeginMarkedContentWithProperties, ClosePath, EndMarkedContent, FillPathNonZero, LineTo,
         MarkedContentPointWithProperties, MoveTo, NonStrokeColorDeviceRgb, NonStrokeColorNamed,
-        SetGraphicsState, StrokeColorNamed, Transform, TypedInstruction,
+        SetGraphicsState, ShowText, StrokeColorNamed, Transform, TypedInstruction,
     };
     use crate::object::Name;
     use crate::object::Number;
@@ -343,6 +343,36 @@ f
         assert!(matches!(
             iter.next(),
             Some(TypedInstruction::EndMarkedContent(EndMarkedContent))
+        ));
+        assert!(iter.next().is_none());
+    }
+
+    #[test]
+    fn stray_delimiters_between_instructions() {
+        let mut iter = TypedIter::new(b"(First) Tj (Second) ] Tj ) } { > (Third) Tj");
+
+        let mut texts = vec![];
+        while let Some(instruction) = iter.next() {
+            match instruction {
+                TypedInstruction::ShowText(ShowText(text)) => texts.push(text.as_bytes().to_vec()),
+                other => panic!("unexpected instruction: {other:?}"),
+            }
+        }
+
+        assert_eq!(
+            texts,
+            [b"First".to_vec(), b"Second".to_vec(), b"Third".to_vec()]
+        );
+    }
+
+    #[test]
+    fn inline_image_without_ei() {
+        let mut iter =
+            TypedIter::new(b"0 0 1 rg BI /W 2 /H 2 /BPC 8 /CS /G /F /AHx ID 0066CCFF > 0 1 0 rg");
+
+        assert!(matches!(
+            iter.next(),
+            Some(TypedInstruction::NonStrokeColorDeviceRgb(_))
         ));
         assert!(iter.next().is_none());
     }
