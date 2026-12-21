@@ -33,6 +33,7 @@ use hayro_interpret::{
 };
 use kurbo::{Affine, BezPath, Rect, Shape};
 use rustc_hash::FxHashMap;
+use std::f64::consts::SQRT_2;
 use std::sync::Arc;
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::{Pixmap, RenderContext};
@@ -415,29 +416,30 @@ impl Recorder {
     }
 }
 
-/// How far past its path's bounding box, in the recording's units, a drawing call under `t`
-/// can paint: a stroke's reach (`stroke_extent`) plus one unit, or one unit for a fill.
-fn pad(t: &Affine, mode: &DrawMode) -> f64 {
-    match mode {
-        DrawMode::Stroke(s) => {
-            let width = s.line_width as f64 * max_scale(t);
-            stroke_extent(width, s.miter_limit as f64) + 1.0
-        }
-        _ => 1.0,
-    }
+/// The box, in the recording's space, of a call that draws `bounds` under `t`: a stroke widens
+/// it by its reach (`stroke_extent`) before `t` applies, as the renderer's own culling does,
+/// so a skewed stroke is covered too. One unit is left for rounding.
+fn item_box(bounds: Rect, t: &Affine, mode: &DrawMode) -> Rect {
+    let reach = match mode {
+        DrawMode::Stroke(s) => stroke_extent(s.line_width as f64, s.miter_limit as f64),
+        _ => 0.0,
+    };
+    t.transform_rect_bbox(bounds.inflate(reach, reach))
+        .inflate(1.0, 1.0)
 }
 
 /// How many pixels past its recorded box an item can paint at replay, which a box in the
 /// recording's units can't know: two for antialiasing and rounding, and for a stroke what
-/// the renderer's minimum width of one pixel reaches (`stroke_extent`). The hairline part
-/// is unchecked: no test draws a hairline's miter tip.
+/// the renderer's minimum width reaches (`stroke_extent`). That width is one pixel along the
+/// matrix's longer column, so along a pixel axis it is √2 at most, when a skew points both
+/// columns the same way.
 fn replay_reach(item: &Item) -> f64 {
-    let mode = match item {
-        Item::Path(.., mode) | Item::Rect(.., mode) | Item::Glyphs(.., mode) => mode,
-        _ => return 2.0,
-    };
-    match mode {
-        DrawMode::Stroke(s) => 2.0 + stroke_extent(1.0, s.miter_limit as f64),
+    match item {
+        Item::Path(.., DrawMode::Stroke(s))
+        | Item::Rect(.., DrawMode::Stroke(s))
+        | Item::Glyphs(.., DrawMode::Stroke(s)) => {
+            2.0 + stroke_extent(SQRT_2, s.miter_limit as f64)
+        }
         _ => 2.0,
     }
 }
@@ -450,11 +452,7 @@ impl<'a> Device<'a> for Recorder {
         let Some(rgba) = self.plain(&props) else {
             return;
         };
-        let p = pad(&props.transform, mode);
-        let bbox = props
-            .transform
-            .transform_rect_bbox(path.bounding_box())
-            .inflate(p, p);
+        let bbox = item_box(path.bounding_box(), &props.transform, mode);
         self.push(
             Item::Path(
                 path.clone(),
@@ -474,8 +472,7 @@ impl<'a> Device<'a> for Recorder {
         let Some(rgba) = self.plain(&props) else {
             return;
         };
-        let p = pad(&props.transform, mode);
-        let bbox = props.transform.transform_rect_bbox(*rect).inflate(p, p);
+        let bbox = item_box(*rect, &props.transform, mode);
         self.push(
             Item::Rect(*rect, props.transform, rgba, props.blend_mode, mode.clone()),
             bbox,
@@ -535,14 +532,12 @@ impl<'a> Device<'a> for Recorder {
                 .or_insert_with(|| Arc::new(o.outline()))
                 .clone();
             if !outline.elements().is_empty() {
-                let b =
-                    (props.transform * g.transform()).transform_rect_bbox(outline.bounding_box());
+                let b = g.transform().transform_rect_bbox(outline.bounding_box());
                 bbox = Some(bbox.map_or(b, |a| a.union(b)));
             }
             glyphs.push((outline, g.transform()));
         }
-        let p = pad(&props.transform, mode);
-        let bbox = bbox.map_or(Rect::ZERO, |b| b.inflate(p, p));
+        let bbox = bbox.map_or(Rect::ZERO, |b| item_box(b, &props.transform, mode));
         self.push(
             Item::Glyphs(
                 glyphs,

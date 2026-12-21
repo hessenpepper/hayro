@@ -53,8 +53,20 @@ pub(crate) fn tests() -> Vec<Test> {
                 generated(
                     miter_tip_and_square_cap(),
                     &[
-                        ("miter tip", (3.0, 438.0, 210.0, 48, 48)),
-                        ("square cap corner", (3.0, 756.0, 126.0, 48, 48)),
+                        ("miter tip", (3.0, 444.0, 210.0, 48, 48)),
+                        ("square cap corner", (3.0, 765.0, 126.0, 48, 48)),
+                    ],
+                )
+            }),
+            Test::new("display_list::hairline_and_skewed_strokes", vec![], || {
+                // Each tile starts past what a box or a reach that ignored the named thing
+                // would keep.
+                generated(
+                    hairline_and_skewed_strokes(),
+                    &[
+                        ("minimum width", (1.0, 143.0, 54.0, 48, 48)),
+                        ("skewed cap", (3.0, 502.0, 366.0, 48, 48)),
+                        ("skewed minimum width", (1.0, 204.0, 176.0, 48, 48)),
                     ],
                 )
             }),
@@ -92,7 +104,7 @@ fn one_page(width: f32, height: f32, content: &[u8]) -> Vec<u8> {
 
 /// On a 300 × 120 page: a 4-wide closed path with a sharp miter join (limit 10) whose tip
 /// reaches 16.8 past the vertex at (140, 42), and a 40-wide square-capped diagonal whose
-/// cap corner reaches 28.3 past its end (230, 70) in x.
+/// cap corner reaches 28.3 past its end (230, 70) in x, more than its miter limit of 1 gives.
 fn miter_tip_and_square_cap() -> Vec<u8> {
     use pdf_writer::Content;
     use pdf_writer::types::{LineCapStyle, LineJoinStyle};
@@ -111,9 +123,30 @@ fn miter_tip_and_square_cap() -> Vec<u8> {
         .close_and_stroke();
     content
         .set_line_width(40.0)
+        .set_miter_limit(1.0)
         .set_line_cap(LineCapStyle::ProjectingSquareCap);
     content.move_to(180.0, 20.0).line_to(230.0, 70.0).stroke();
     one_page(300.0, 120.0, &content.finish())
+}
+
+/// On a 300 × 220 page, strokes whose reach past the path is not half their width times the
+/// longest column of the matrix:
+///
+/// - a zero-width closed path, drawn one pixel wide, whose miter tip reaches 4.2 pixels past
+///   the vertex at (139.9, 142);
+/// - under a matrix whose columns both point along x, a 20-wide square-capped line whose cap
+///   corner reaches 20 past its end at x = 150, where the longest column is 1.005 long;
+/// - under a milder such matrix, a zero-width path with miter limit 100, whose tip reaches
+///   about 59 pixels past the vertex at (150, 20).
+fn hairline_and_skewed_strokes() -> Vec<u8> {
+    one_page(
+        300.0,
+        220.0,
+        b"0.1 G 10 M 0 w 39.9 130 m 139.9 142 l 39.9 154 l s \
+          q 1 M 2 J 20 w 1 0.1 1 -0.1 100 80 cm 0 0 m 50 0 l S Q \
+          q 100 M 0 w 1 0.5 1 -0.5 150 20 cm \
+          0 0 m -71.5 -70 l -70 -71.5 l s Q",
+    )
 }
 
 /// A page of dashed strokes: a closed rectangle (`re`), a closed four-sided path drawn the

@@ -138,8 +138,9 @@ impl Renderer<'_> {
 /// How far a stroke `width` wide can reach past its path, in the same units: half the width
 /// times the miter limit (a miter join's tip) or times √2 (a square cap's corner), whichever
 /// is more. The one rule for the renderer's culling (`stroke_path`) and the display list's
-/// stroke boxes; `display_list::miter_tip_and_square_cap` in `hayro-tests` fails if a
-/// recorded box falls short of what the renderer draws.
+/// stroke boxes; `display_list::miter_tip_and_square_cap` and
+/// `display_list::hairline_and_skewed_strokes` in `hayro-tests` fail if a recorded box falls
+/// short of what the renderer draws.
 pub(crate) fn stroke_extent(width: f64, miter_limit: f64) -> f64 {
     width / 2.0 * miter_limit.max(SQRT_2)
 }
