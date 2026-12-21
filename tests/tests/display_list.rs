@@ -9,6 +9,8 @@ use hayro::kurbo::{Affine, Rect};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{DisplayList, render_region};
 use hayro_syntax::Pdf;
+use hayro_syntax::page::Page;
+use std::cell::Cell;
 
 /// Committed PDFs covering text (TrueType, Type 1, CFF, CID), stroke styles, clips, an
 /// inline image and a drawing. None of them needs a fallback, so the replay is compared, not
@@ -70,6 +72,15 @@ pub(crate) fn tests() -> Vec<Test> {
                     ],
                 )
             }),
+            Test::new(
+                "display_list::transparency_groups",
+                vec![],
+                transparency_groups_match,
+            ),
+            Test::new("display_list::images", vec![], || generated(images(), &[])),
+            Test::unit("display_list::fallbacks", fallbacks),
+            Test::unit("display_list::canceling", canceling),
+            Test::unit("display_list::concurrent_replays", concurrent_replays),
         ])
         .collect()
 }
@@ -177,6 +188,395 @@ fn dashed_paths() -> Vec<u8> {
     one_page(200.0, 200.0, &content.finish())
 }
 
+/// A one-page PDF of 200 by 200 points drawing `content`, whose page has `resources`.
+/// `objects` are numbered from 5, each a whole object (a dictionary, or a stream).
+fn page_with(resources: &str, content: &str, objects: &[String]) -> Vec<u8> {
+    let mut all = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
+             /Resources << {resources} >> >>"
+        ),
+        stream("", content),
+    ];
+    all.extend_from_slice(objects);
+
+    let mut pdf = "%PDF-1.7\n".to_string();
+    let mut offsets = vec![];
+    for (index, object) in all.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf += &format!("{} 0 obj\n{object}\nendobj\n", index + 1);
+    }
+    let (xref, size) = (pdf.len(), all.len() + 1);
+    pdf += &format!("xref\n0 {size}\n0000000000 65535 f \n");
+    for offset in offsets {
+        pdf += &format!("{offset:010} 00000 n \n");
+    }
+    pdf += &format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF");
+    pdf.into_bytes()
+}
+
+fn stream(entries: &str, data: &str) -> String {
+    format!(
+        "<< /Length {} {entries} >>\nstream\n{data}\nendstream",
+        data.len()
+    )
+}
+
+/// A form of the page's size that is a transparency group with `flags`.
+fn group(flags: &str, resources: &str, content: &str) -> String {
+    stream(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Resources << {resources} >> \
+             /Group << /S /Transparency /CS /DeviceRGB {flags} >>"
+        ),
+        content,
+    )
+}
+
+/// Pages that draw three overlapping rectangles, half transparent and multiplied, in a group
+/// that is itself half transparent and multiplied, over a yellow half page: the group with
+/// each pair of the isolated and knockout flags, and a group that holds two of those.
+fn transparency_groups() -> Vec<Vec<u8>> {
+    let state = "/ExtGState << /H 5 0 R >>";
+    let drawing = "/H gs 1 0 0 rg 30 30 80 80 re f 0 1 0 rg 60 60 80 80 re f \
+                   0 0 1 RG 12 w 90 45 40 110 re S";
+    let objects = [
+        "<< /Type /ExtGState /ca 0.5 /CA 0.5 /BM /Multiply >>".to_string(),
+        group("/I false /K false", state, drawing),
+        group("/I true /K false", state, drawing),
+        group("/I false /K true", state, drawing),
+        group("/I true /K true", state, drawing),
+        group(
+            "/I true /K true",
+            "/ExtGState << /H 5 0 R >> /XObject << /G7 7 0 R /G8 8 0 R >>",
+            "/H gs 0.6 0 0 0.6 0 0 cm /G7 Do 1 0 0 1 90 90 cm /G8 Do",
+        ),
+    ];
+    (6..=10)
+        .map(|id| {
+            page_with(
+                &format!("/ExtGState << /H 5 0 R >> /XObject << /G {id} 0 R >>"),
+                "1 1 0 rg 0 0 100 200 re f /H gs /G Do",
+                &objects,
+            )
+        })
+        .collect()
+}
+
+/// A replay draws what a direct render draws with groups of every kind, and the region drawn
+/// inside the group is neither the paper nor the yellow, so the group did draw.
+fn transparency_groups_match() -> Outcome {
+    for (index, bytes) in transparency_groups().into_iter().enumerate() {
+        let inside = ("inside the group", (3.0, 200.0, 200.0, 64, 64));
+        match generated(bytes, &[inside]) {
+            Outcome::Passed => {}
+            Outcome::Failed(why) => return Outcome::Failed(format!("group {index}: {why}")),
+            other => return other,
+        }
+    }
+    Outcome::Passed
+}
+
+/// Hexadecimal samples of an image: `count` bytes that vary along rows and columns.
+fn samples(count: usize) -> String {
+    (0..count)
+        .map(|i| format!("{:02x}", (i * 37 + i / 7 * 11) % 256))
+        .collect::<String>()
+        + ">"
+}
+
+/// Images the list decodes: enlarged and reduced ones, in color and in gray, interpolated,
+/// with an alpha channel of their own size and of another, and a stencil painted half
+/// transparent and multiplied.
+fn images() -> Vec<u8> {
+    let image = |entries: &str, count| {
+        stream(
+            &format!("/Type /XObject /Subtype /Image /Filter /ASCIIHexDecode {entries}"),
+            &samples(count),
+        )
+    };
+    page_with(
+        "/ExtGState << /H 5 0 R >> /XObject << /Small 6 0 R /Large 7 0 R /Masked 8 0 R \
+         /Uneven 9 0 R /Stencil 12 0 R >>",
+        "q 80 0 0 80 10 10 cm /Small Do Q q 30 0 0 30 110 10 cm /Large Do Q \
+         q 0.8 0.9 1 rg 0 100 200 100 re f Q \
+         q 24 0 0 24 10 120 cm /Masked Do Q q 60 0 0 50 60 120 cm /Uneven Do Q \
+         q /H gs 1 0 0 rg 60 0 0 60 130 110 cm /Stencil Do Q",
+        &[
+            "<< /Type /ExtGState /ca 0.5 /BM /Multiply >>".to_string(),
+            image(
+                "/Width 5 /Height 4 /BitsPerComponent 8 /ColorSpace /DeviceRGB",
+                60,
+            ),
+            image(
+                "/Width 90 /Height 70 /BitsPerComponent 8 /ColorSpace /DeviceGray \
+                 /Interpolate true",
+                6300,
+            ),
+            image(
+                "/Width 60 /Height 60 /BitsPerComponent 8 /ColorSpace /DeviceRGB \
+                 /SMask 10 0 R",
+                10800,
+            ),
+            image(
+                "/Width 20 /Height 10 /BitsPerComponent 8 /ColorSpace /DeviceRGB \
+                 /SMask 11 0 R",
+                600,
+            ),
+            image(
+                "/Width 60 /Height 60 /BitsPerComponent 8 /ColorSpace /DeviceGray",
+                3600,
+            ),
+            image(
+                "/Width 7 /Height 9 /BitsPerComponent 8 /ColorSpace /DeviceGray",
+                63,
+            ),
+            image(
+                "/Width 24 /Height 16 /BitsPerComponent 1 /ImageMask true",
+                48,
+            ),
+        ],
+    )
+}
+
+/// The page's list, and the transform from the page to the list's space: un-rotated points,
+/// y down from the top of the crop box, as Signal Path records.
+fn recorded(page: &Page<'_>) -> (DisplayList, Affine) {
+    let crop = page.intersected_crop_box().to_kurbo();
+    let to_space = Affine::new([1.0, 0.0, 0.0, -1.0, -crop.x0, crop.y1]);
+    let bounds = Rect::new(0.0, 0.0, crop.width(), crop.height());
+    let list = DisplayList::record(page, &interpreter_settings(), to_space, bounds);
+    (list, to_space)
+}
+
+/// What a list can't hold makes it fall back, for the reason named, and its replay is then a
+/// direct render.
+fn fallbacks() {
+    let mask = "<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G 6 0 R >> >>";
+    let gray = group("", "", "0.5 g 20 20 160 160 re f");
+    let shading = "<< /Type /Pattern /PatternType 2 /Shading << /ShadingType 2 \
+                   /ColorSpace /DeviceRGB /Coords [0 0 200 0] /Function << /FunctionType 2 \
+                   /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >>";
+    let stencil = stream(
+        "/Type /XObject /Subtype /Image /Width 8 /Height 2 /BitsPerComponent 1 \
+         /ImageMask true /Filter /ASCIIHexDecode",
+        "a55a>",
+    );
+    let square = stream("", "1000 0 0 0 1000 1000 d1 0 0 800 800 re f");
+    let type3 = "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] \
+                 /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a 6 0 R >> \
+                 /Encoding << /Type /Encoding /Differences [97 /a] >> /FirstChar 97 \
+                 /LastChar 97 /Widths [1000] >>";
+    let state = "/ExtGState << /M 5 0 R >>";
+    let form = "/ExtGState << /M 5 0 R >> /XObject << /X 7 0 R >>";
+    let solid = || group("", "", "1 0 0 rg 10 10 150 150 re f");
+    let image = || {
+        stream(
+            "/Type /XObject /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 \
+             /ColorSpace /DeviceGray /Filter /ASCIIHexDecode",
+            "2080>",
+        )
+    };
+
+    let cases = [
+        (
+            "a pattern paint",
+            page_with(
+                "/Pattern << /P 5 0 R >>",
+                "/Pattern cs /P scn 10 10 150 150 re f",
+                &[shading.to_string()],
+            ),
+        ),
+        (
+            "a soft mask",
+            page_with(
+                state,
+                "/M gs 1 0 0 rg 10 10 150 150 re f",
+                &[mask.to_string(), gray.clone()],
+            ),
+        ),
+        (
+            "a group with a soft mask",
+            page_with(
+                form,
+                "/M gs /X Do",
+                &[mask.to_string(), gray.clone(), solid()],
+            ),
+        ),
+        // The interpreter draws an image in a group, which carries the mask.
+        (
+            "a group with a soft mask",
+            page_with(
+                form,
+                "/M gs 150 0 0 150 10 10 cm /X Do",
+                &[mask.to_string(), gray, image()],
+            ),
+        ),
+        (
+            "a stencil image painted with a pattern",
+            page_with(
+                "/Pattern << /P 5 0 R >> /XObject << /X 6 0 R >>",
+                "/Pattern cs /P scn 150 0 0 150 10 10 cm /X Do",
+                &[shading.to_string(), stencil],
+            ),
+        ),
+        (
+            "a Type 3 glyph",
+            page_with(
+                "/Font << /F 5 0 R >>",
+                "BT /F 100 Tf 10 10 Td (a) Tj ET",
+                &[type3.to_string(), square],
+            ),
+        ),
+    ];
+    let settings = interpreter_settings();
+    for (reason, bytes) in cases {
+        let pdf = Pdf::new(bytes).unwrap();
+        let page = &pdf.pages()[0];
+        let (list, to_space) = recorded(page);
+        assert_eq!(list.fallback(), Some(reason));
+        assert!(list.is_empty(), "{reason}: the list holds nothing");
+
+        let transform = Affine::translate((-30.0, -140.0)) * Affine::scale(1.5);
+        let replayed = list
+            .replay(page, &settings, transform, 160, 160, WHITE, &|| false)
+            .unwrap();
+        let direct = render_region(
+            page,
+            &settings,
+            transform * to_space,
+            160,
+            160,
+            WHITE,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(replayed.data_as_u8_slice(), direct.data_as_u8_slice());
+        assert!(
+            direct.data_as_u8_slice().chunks(4).any(|p| p != [255; 4]),
+            "{reason}: renders blank"
+        );
+        assert!(
+            list.replay(page, &settings, transform, 160, 160, WHITE, &|| true)
+                .is_none(),
+            "{reason}: canceled"
+        );
+    }
+}
+
+/// 3,000 squares, more than a replay draws between two questions whether to stop.
+fn many_squares() -> Vec<u8> {
+    let mut content = String::new();
+    for i in 0..3000 {
+        content += &format!(
+            "0.{} 0.2 0.6 rg {} {} 2 2 re f ",
+            i % 10,
+            i % 60 * 3 + 5,
+            i / 60 * 3 + 5
+        );
+    }
+    page_with("", &content, &[])
+}
+
+/// A replay and a direct render give nothing when canceled before they start or on the way,
+/// and the same list and page then draw in full, as an uncanceled render of a fresh one does.
+fn canceling() {
+    let settings = interpreter_settings();
+    let bytes = many_squares();
+    let fresh = Pdf::new(bytes.clone()).unwrap();
+    let pdf = Pdf::new(bytes).unwrap();
+    let page = &pdf.pages()[0];
+    let (list, to_space) = recorded(page);
+    let replay = |cancelled: &dyn Fn() -> bool| {
+        list.replay(
+            page,
+            &settings,
+            Affine::IDENTITY,
+            200,
+            200,
+            WHITE,
+            cancelled,
+        )
+    };
+    let direct = |page, cancelled: &dyn Fn() -> bool| {
+        render_region(page, &settings, to_space, 200, 200, WHITE, cancelled)
+    };
+
+    // The first question comes before anything is drawn; `true` is given to question `at`.
+    let asked = Cell::new(0);
+    let cancel_at = |at| {
+        asked.set(0);
+        let asked = &asked;
+        move || {
+            asked.set(asked.get() + 1);
+            asked.get() == at
+        }
+    };
+    for at in [1, 3] {
+        assert!(replay(&cancel_at(at)).is_none(), "replay, question {at}");
+        assert_eq!(asked.get(), at, "the replay stopped where it was told to");
+    }
+    for at in [1, 1500] {
+        assert!(direct(page, &cancel_at(at)).is_none(), "direct, call {at}");
+        assert_eq!(asked.get(), at, "the direct render drew nothing more");
+    }
+
+    let whole = direct(&fresh.pages()[0], &|| false).unwrap();
+    assert!(whole.data_as_u8_slice().chunks(4).any(|p| p != [255; 4]));
+    for (name, again) in [
+        ("replay", replay(&cancel_at(0))),
+        ("direct", direct(page, &cancel_at(0))),
+    ] {
+        assert!(
+            again.unwrap().data_as_u8_slice() == whole.data_as_u8_slice(),
+            "{name} after canceling"
+        );
+    }
+}
+
+/// Eight threads replay one list at once, each its own offset region, as an application's
+/// tiles do. Each gets what a direct render of its region gives, however they interleave.
+fn concurrent_replays() {
+    let settings = interpreter_settings();
+    let bytes = images();
+    let pdf = Pdf::new(bytes).unwrap();
+    let page = &pdf.pages()[0];
+    let (list, to_space) = recorded(page);
+    let start = std::sync::Barrier::new(8);
+
+    std::thread::scope(|scope| {
+        for i in 0..8 {
+            let (list, settings, start) = (&list, &settings, &start);
+            scope.spawn(move || {
+                let transform = Affine::translate((-60.5 * f64::from(i), -31.25 * f64::from(i)))
+                    * Affine::scale(3.0);
+                let direct = render_region(
+                    page,
+                    settings,
+                    transform * to_space,
+                    128,
+                    128,
+                    WHITE,
+                    &|| false,
+                )
+                .unwrap();
+                start.wait();
+                for _ in 0..4 {
+                    let replayed = list
+                        .replay(page, settings, transform, 128, 128, WHITE, &|| false)
+                        .unwrap();
+                    assert!(
+                        replayed.data_as_u8_slice() == direct.data_as_u8_slice(),
+                        "region {i} differs"
+                    );
+                }
+            });
+        }
+    });
+}
+
 /// Replays every page for the whole page, an offset tile and the `extra` regions, and
 /// compares each with `render_region`, byte for byte. Fails a page that falls back, a whole
 /// page that renders blank, and an extra region the direct render leaves blank (it would
@@ -186,11 +586,8 @@ fn replay_matches_direct(pdf: &Pdf, extra: &[(&str, Region)]) -> Outcome {
     let never = || false;
 
     for (index, page) in pdf.pages().iter().enumerate() {
-        // Un-rotated points, y down from the top of the crop box, as Signal Path records.
         let crop = page.intersected_crop_box().to_kurbo();
-        let to_space = Affine::new([1.0, 0.0, 0.0, -1.0, -crop.x0, crop.y1]);
-        let bounds = Rect::new(0.0, 0.0, crop.width(), crop.height());
-        let list = DisplayList::record(page, &settings, to_space, bounds);
+        let (list, to_space) = recorded(page);
         if let Some(why) = list.fallback() {
             return Outcome::Failed(format!("page {index} falls back: {why}"));
         }
