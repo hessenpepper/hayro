@@ -23,6 +23,16 @@ impl<'a> Array<'a> {
         ArrayIter::new(self.data, &self.ctx)
     }
 
+    /// Returns an iterator over the objects of the array that reports an unreadable one, such
+    /// as `--1`, and goes on to the objects after it.
+    ///
+    /// Every other iterator of an array ends at such an object as it does at the end of the
+    /// array, so what follows it is lost without notice. Use this one where that matters, for
+    /// example to refuse to save a page whose `/Contents` can't be read in full.
+    pub fn checked_iter(&self) -> CheckedArrayIter<'a> {
+        CheckedArrayIter(self.raw_iter())
+    }
+
     /// Returns an iterator over the resolved objects of the array.
     #[allow(
         private_bounds,
@@ -165,6 +175,50 @@ impl<'a> Iterator for ArrayIter<'a> {
         // Skipping accepts some items that can't be read.
         self.reader
             .read_with_context::<MaybeRef<Object<'_>>>(&self.ctx)
+    }
+}
+
+/// An object of an array that can't be read.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct UnreadableObject;
+
+impl Display for UnreadableObject {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        f.write_str("unreadable object")
+    }
+}
+
+impl core::error::Error for UnreadableObject {}
+
+/// An iterator over the items of an array that reports the unreadable ones; see
+/// [`Array::checked_iter`].
+pub struct CheckedArrayIter<'a>(ArrayIter<'a>);
+
+impl<'a> Iterator for CheckedArrayIter<'a> {
+    type Item = Result<MaybeRef<Object<'a>>, UnreadableObject>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(item) = self.0.next() {
+            return Some(Ok(item));
+        }
+
+        // A failed read leaves the reader at the item, past the white space before it.
+        let ArrayIter { reader, ctx } = &mut self.0;
+        if reader.at_end() {
+            return None;
+        }
+
+        let skipped = if ctx.in_content_stream() {
+            reader.skip::<Object<'_>>(true)
+        } else {
+            reader.skip::<MaybeRef<Object<'_>>>(false)
+        };
+        // Reading the array skipped every item, so this only keeps the iterator finite.
+        if skipped.is_none() {
+            reader.jump_to_end();
+        }
+
+        Some(Err(UnreadableObject))
     }
 }
 
@@ -498,5 +552,49 @@ mod tests {
     #[test]
     fn array_with_unreadable_item() {
         let _ = array_ref_impl(b"[true <<>>stream false]");
+    }
+
+    /// The kinds of `checked_iter`'s items, `None` for an unreadable one.
+    fn checked_impl(data: &[u8]) -> Vec<Option<MaybeRef<Object<'_>>>> {
+        Reader::new(data)
+            .read_with_context::<Array<'_>>(&ReaderContext::new(XRef::dummy(), false))
+            .unwrap()
+            .checked_iter()
+            .map(Result::ok)
+            .collect()
+    }
+
+    #[test]
+    fn checked_iter_reports_unreadable_items_and_goes_on() {
+        assert_eq!(array_ref_impl(b"[true --1 false]").unwrap().len(), 1);
+
+        for data in [
+            &b"[true --1 false]"[..],
+            b"[true +-1 % a comment\n false ]",
+            b"[(a)--1/A]",
+        ] {
+            let items = checked_impl(data);
+            assert_eq!(items.len(), 3, "{items:?}");
+            assert!(items[0].is_some());
+            assert!(items[1].is_none());
+            assert!(items[2].is_some());
+        }
+
+        let items = checked_impl(b"[--1 --2 3 --4]");
+        let readable = items.iter().map(Option::is_some).collect::<Vec<_>>();
+        assert_eq!(readable, [false, false, true, false]);
+    }
+
+    #[test]
+    fn checked_iter_matches_raw_iter_on_readable_arrays() {
+        for data in [
+            &b"[]"[..],
+            b"[ % only a comment\n ]",
+            b"[1 2 0 R null (a) /B [--1] << /C 3 >> ]",
+        ] {
+            let raw = array_ref_impl(data).unwrap();
+            let checked = checked_impl(data).into_iter().collect::<Option<Vec<_>>>();
+            assert_eq!(format!("{checked:?}"), format!("{:?}", Some(raw)));
+        }
     }
 }

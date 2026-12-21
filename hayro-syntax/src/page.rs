@@ -530,20 +530,32 @@ impl<'a> PageTreeFrame<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::Rotation;
+    use super::{Page, Rotation};
     use crate::Pdf;
+    use crate::object::array::UnreadableObject;
+    use crate::object::dict::keys::CONTENTS;
+    use crate::object::{Array, MaybeRef, Object};
     use alloc::format;
     use alloc::string::String;
     use alloc::vec::Vec;
 
     /// A one-page PDF whose page has `/Rotate rotate` (none when `None`), with a correct xref table.
     fn one_page(rotate: Option<i32>) -> Vec<u8> {
-        let rotate = rotate.map(|r| format!(" /Rotate {r}")).unwrap_or_default();
-        let objects = [
-            String::from("<< /Type /Catalog /Pages 2 0 R >>"),
-            String::from("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
-            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100]{rotate} >>"),
-        ];
+        let rotate = rotate.map(|r| format!("/Rotate {r}")).unwrap_or_default();
+        page_with(&rotate, &[])
+    }
+
+    /// A one-page PDF whose page has `entries`, with `objects` numbered from 4 and a correct
+    /// xref table.
+    fn page_with(entries: &str, objects: &[&str]) -> Vec<u8> {
+        let page = format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] {entries} >>");
+        let mut all = Vec::from([
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            &page,
+        ]);
+        all.extend(objects);
+        let objects = all;
         let mut out = String::from("%PDF-1.7\n");
         let mut offsets = Vec::new();
         for (i, body) in objects.iter().enumerate() {
@@ -588,6 +600,43 @@ mod tests {
             let pdf = Pdf::new(one_page(rotate)).unwrap();
             let page = &pdf.pages()[0];
             assert_eq!(page.rotation().degrees(), degrees, "/Rotate {rotate:?}");
+        }
+    }
+
+    /// `checked_iter` lets a caller refuse a page whose `/Contents` array has an item that is
+    /// unreadable or not a stream. The page's own reading of it stops at the first kind and
+    /// passes over the second, and in both cases says nothing.
+    #[test]
+    fn unreadable_contents_items_can_be_told_from_the_end() {
+        let first = "<< /Length 3 >>\nstream\n1 w\nendstream";
+        let second = "<< /Length 3 >>\nstream\n2 w\nendstream";
+        for (contents, readable, read) in [
+            ("[4 0 R 5 0 R]", Ok(true), "1 w 2 w "),
+            ("[4 0 R --1 5 0 R]", Err(UnreadableObject), "1 w "),
+            ("[4 0 R 7 5 0 R]", Ok(false), "1 w 2 w "),
+        ] {
+            let pdf = Pdf::new(page_with(
+                &format!("/Contents {contents}"),
+                &[first, second],
+            ))
+            .unwrap();
+            let page = &pdf.pages()[0];
+            let items = page.raw().get::<Array<'_>>(CONTENTS).unwrap();
+
+            let all_streams = items
+                .checked_iter()
+                .map(|item| Ok(matches!(resolve(page, item?), Some(Object::Stream(_)))))
+                .collect::<Result<Vec<_>, _>>()
+                .map(|streams| streams.into_iter().all(|is_stream| is_stream));
+            assert_eq!(all_streams, readable, "{contents}");
+            assert_eq!(page.page_stream(), Some(read.as_bytes()), "{contents}");
+        }
+    }
+
+    fn resolve<'a>(page: &Page<'a>, item: MaybeRef<Object<'a>>) -> Option<Object<'a>> {
+        match item {
+            MaybeRef::Ref(r) => page.xref().get(r.into()),
+            MaybeRef::NotRef(object) => Some(object),
         }
     }
 }
