@@ -162,6 +162,8 @@ pub enum UnreadablePart {
     /// The value of a dictionary's entry with this key. A page's `/Contents` that is neither a
     /// stream nor an array counts as unreadable, and so does an item of it that is not a stream.
     Entry(String),
+    /// This whole number, which reads but can't be written: it needs more than 32 bits.
+    Number(String),
     /// The data of a stream: it can't be decoded.
     Stream,
     /// All of it.
@@ -173,6 +175,7 @@ impl fmt::Display for Unreadable {
         match &self.part {
             UnreadablePart::Item(index) => write!(f, "item {} of an array in ", index + 1)?,
             UnreadablePart::Entry(key) => write!(f, "the value of /{key} in ")?,
+            UnreadablePart::Number(number) => write!(f, "the number {number} in ")?,
             UnreadablePart::Stream => f.write_str("the stream in ")?,
             UnreadablePart::Whole => {}
         }
@@ -180,11 +183,22 @@ impl fmt::Display for Unreadable {
             Some(id) => write!(f, "object {} {}", id.obj_number, id.gen_number)?,
             None => f.write_str("a direct object")?,
         }
-        f.write_str(" can't be read")
+        match &self.part {
+            UnreadablePart::Number(_) => f.write_str(" can't be written exactly"),
+            _ => f.write_str(" can't be read"),
+        }
     }
 }
 
 impl std::error::Error for Unreadable {}
+
+impl Unreadable {
+    /// Names `object` as what this is in, unless it is known already.
+    fn inside(mut self, object: Option<ObjectIdentifier>) -> Self {
+        self.object = self.object.or(object);
+        self
+    }
+}
 
 /// The items of `array`, for copying it. `raw_iter` would end at an item that can't be read, as
 /// if the array did.
@@ -434,7 +448,8 @@ fn write_dependencies(
         if let Some(object) = referenced(ref_, ctx.pdf)?
             && let Some(new_ref) = ctx.map_ref(ref_)?
         {
-            write_indirect(&object, chunk, new_ref, ctx)?;
+            write_indirect(&object, chunk, new_ref, ctx)
+                .map_err(|e| e.inside(Some(ref_.into())))?;
         }
     }
     Ok(())
@@ -509,7 +524,8 @@ fn serialize_resources(
             let mut output = output.insert(Name(key)).dict();
 
             for (name, obj) in checked_entries(dict) {
-                obj?.write_direct(output.insert(Name(name.deref())), ctx)?;
+                obj?.write_direct(output.insert(Name(name.deref())), ctx)
+                    .map_err(|e| e.inside(dict.obj_id()))?;
             }
         }
     }

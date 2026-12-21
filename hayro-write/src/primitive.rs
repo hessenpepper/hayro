@@ -1,4 +1,6 @@
-use crate::{ExtractionContext, Unreadable, checked_entries, checked_items, resolved_entry};
+use crate::{
+    ExtractionContext, Unreadable, UnreadablePart, checked_entries, checked_items, resolved_entry,
+};
 use hayro_syntax::Filter;
 use hayro_syntax::object;
 use hayro_syntax::object::dict::keys::{
@@ -34,12 +36,28 @@ impl WriteDirect for object::ObjRef {
 
 impl WriteDirect for Number {
     fn write_direct(&self, obj: Obj<'_>, _: &mut ExtractionContext<'_>) -> Result<(), Unreadable> {
-        let float_num = self.as_f64();
+        let value = self.as_f64();
+        if value.fract() != 0.0 {
+            obj.primitive(value as f32);
+            return Ok(());
+        }
 
-        if float_num.fract() == 0.0 {
-            obj.primitive(float_num as i32);
+        // `pdf-writer` has 32-bit numbers only, and overflows on the lowest integer. Beyond the
+        // integers it writes a real, in the shortest form that is that `f32`, which may be
+        // another whole number.
+        let whole = self.as_i64();
+        let real = whole as f32;
+        if let Ok(int) = i32::try_from(whole)
+            && int != i32::MIN
+        {
+            obj.primitive(int);
+        } else if real.to_string().parse() == Ok(whole) {
+            obj.primitive(real);
         } else {
-            obj.primitive(float_num as f32);
+            return Err(Unreadable {
+                object: None,
+                part: UnreadablePart::Number(value.to_string()),
+            });
         }
         Ok(())
     }
@@ -81,7 +99,9 @@ impl WriteDirect for object::Array<'_> {
     ) -> Result<(), Unreadable> {
         let mut arr = obj.array();
         for item in checked_items(self) {
-            item?.write_direct(arr.push(), ctx)?;
+            item?
+                .write_direct(arr.push(), ctx)
+                .map_err(|e| e.inside(self.obj_id()))?;
         }
         Ok(())
     }
@@ -210,7 +230,8 @@ fn write_dict(
         }
 
         if !IGNORE_KEYS.contains(&name.deref()) {
-            val?.write_direct(pdf_dict.insert(pdf_writer::Name(name.deref())), ctx)?;
+            val?.write_direct(pdf_dict.insert(pdf_writer::Name(name.deref())), ctx)
+                .map_err(|e| e.inside(hayro_dict.obj_id()))?;
         }
     }
     Ok(())

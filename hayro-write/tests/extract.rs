@@ -2,7 +2,9 @@
 
 use hayro_syntax::Pdf;
 use hayro_syntax::object::dict::keys::{ANNOTS, DEST, P, PARENT, POPUP, SUBTYPE, TYPE};
-use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Null, ObjRef, Object, ObjectIdentifier};
+use hayro_syntax::object::{
+    Array, Dict, MaybeRef, Name, Null, Number, ObjRef, Object, ObjectIdentifier,
+};
 use hayro_write::{
     ChunkSettings, ExtractionError, ExtractionQuery, Unreadable, UnreadablePart, extract,
 };
@@ -576,4 +578,65 @@ fn a_reference_to_a_listed_object_that_is_not_in_the_file_is_null() {
     assert!(copied.contains("/Annots [null 4 0 R]"), "{copied}");
     assert!(copied.contains("/AP null"), "{copied}");
     assert!(refusal(&source, ExtractionQuery::XObject(0)).is_ok());
+}
+
+/// A whole number is copied exactly, or refused if `pdf-writer` can't write it.
+#[test]
+fn whole_numbers_are_copied_exactly_or_refused() {
+    let page = ExtractionQuery::Page(0);
+    let ink = |number: &str| two_pages("[5 0 R]", &[&format!("<< /A [{number}] >>")]);
+
+    for number in [
+        "2147483647",
+        "-2147483647",
+        "-7",
+        "3000000000",
+        "-3000000000",
+        "1099511600000",
+    ] {
+        let out = extracted(&ink(number), &[page]);
+        let annot = annotations(&out, 0).iter::<Dict<'_>>().next().unwrap();
+        let copied = annot
+            .get::<Array<'_>>(b"A")
+            .unwrap()
+            .iter::<Number>()
+            .next()
+            .unwrap();
+        assert_eq!(copied.as_i64().to_string(), number);
+    }
+
+    let refused = |object, number: &str| {
+        Err(Unreadable {
+            object: Some(ObjectIdentifier::new(object, 0)),
+            part: UnreadablePart::Number(number.into()),
+        })
+    };
+    for number in [
+        "4294967295",
+        "-4294967296",
+        "2147483648",
+        "9007199254740992",
+    ] {
+        assert_eq!(refusal(&ink(number), page), refused(5, number));
+        // An object of its own, and a direct value in the page.
+        assert_eq!(
+            refusal(&two_pages("[5 0 R]", &[number]), page),
+            refused(5, number)
+        );
+        assert_eq!(
+            refusal(&two_pages(&format!("[{number}]"), &[]), page),
+            refused(3, number)
+        );
+        let resources = one_page(
+            "",
+            &format!("/Resources << /Font << /F {number} >> >>"),
+            &[],
+        );
+        assert_eq!(refusal(&resources, page), refused(3, number));
+    }
+    assert!(refusal(&ink("123456789012345678901234567890"), page).is_err());
+    assert_eq!(
+        refusal(&ink("4294967295"), page).unwrap_err().to_string(),
+        "the number 4294967295 in object 5 0 can't be written exactly"
+    );
 }
