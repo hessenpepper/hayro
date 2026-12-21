@@ -165,7 +165,8 @@ pub enum UnreadablePart {
     Entry(String),
     /// This whole number, which reads but can't be written: it needs more than 32 bits.
     Number(String),
-    /// The data of a stream that had to be decoded: it can't be, or only its start can.
+    /// The data of a stream: it can't be decrypted or, where it has to be decoded, at most its
+    /// start can.
     Stream,
     /// All of it.
     Whole,
@@ -371,7 +372,7 @@ fn write_xobject(
     let content = page_content(page, ctx.pdf)?;
     let encoded_stream = match &content {
         Content::Encoded(content) => Cow::Borrowed(content.as_slice()),
-        Content::Damaged(stream) => stream.raw_data(),
+        Content::Damaged(stream) => raw_data(stream)?,
     };
     let mut x_object = chunk.form_xobject(xobj_ref, &encoded_stream);
     match &content {
@@ -528,6 +529,13 @@ fn decoded_content<'a>(stream: &Stream<'a>) -> Result<Option<Cow<'a, [u8]>>, Unr
         Err(DecodeFailure::Incomplete) => Ok(None),
         Err(_) => Err(unreadable_stream(stream)),
     }
+}
+
+/// The stream's data as it is encoded in the copy, which is not encrypted.
+fn raw_data<'a>(stream: &Stream<'a>) -> Result<Cow<'a, [u8]>, Unreadable> {
+    stream
+        .checked_raw_data()
+        .map_err(|_| unreadable_stream(stream))
 }
 
 fn unreadable_stream(stream: &Stream<'_>) -> Unreadable {

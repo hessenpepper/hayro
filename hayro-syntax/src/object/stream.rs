@@ -24,30 +24,36 @@ pub struct Stream<'a> {
 }
 
 impl<'a> Stream<'a> {
-    /// Return the decrypted but undecoded data of the stream.
+    /// Return the decrypted but undecoded data of the stream, empty if it can't be decrypted.
     pub fn raw_data(&self) -> Cow<'a, [u8]> {
+        self.checked_raw_data().unwrap_or_default()
+    }
+
+    /// Return the decrypted but undecoded data of the stream, or [`DecodeFailure::Decrypt`].
+    pub fn checked_raw_data(&self) -> Result<Cow<'a, [u8]>, DecodeFailure> {
         let ctx = self.dict.ctx();
 
-        if ctx.xref().needs_decryption(ctx)
-            && self.dict.get::<Name<'_>>(TYPE).as_deref() != Some(XREF)
+        // Encrypted or not, no data is no data.
+        if self.data.is_empty()
+            || !ctx.xref().needs_decryption(ctx)
+            || self.dict.get::<Name<'_>>(TYPE).as_deref() == Some(XREF)
         {
-            let crypt_filter = self.crypt_filter();
-            let target = match &crypt_filter {
-                Some(name) => DecryptionTarget::Named(name),
-                None => DecryptionTarget::Stream,
-            };
+            return Ok(Cow::Borrowed(self.data));
+        }
 
-            match self.dict.obj_id() {
-                Some(obj_id) => Cow::Owned(
-                    ctx.xref()
-                        .decrypt(obj_id, self.data, target)
-                        // TODO: MAybe an error would be better?
-                        .unwrap_or_default(),
-                ),
-                None => Cow::Borrowed(self.data),
-            }
-        } else {
-            Cow::Borrowed(self.data)
+        let crypt_filter = self.crypt_filter();
+        let target = match &crypt_filter {
+            Some(name) => DecryptionTarget::Named(name),
+            None => DecryptionTarget::Stream,
+        };
+
+        match self.dict.obj_id() {
+            Some(obj_id) => ctx
+                .xref()
+                .decrypt(obj_id, self.data, target)
+                .map(Cow::Owned)
+                .ok_or(DecodeFailure::Decrypt),
+            None => Ok(Cow::Borrowed(self.data)),
         }
     }
 
@@ -82,10 +88,11 @@ impl<'a> Stream<'a> {
 
     /// Return the decoded data of a stream that doesn't use an image filter, or
     /// [`DecodeFailure::Incomplete`] where [`Stream::decoded_data`] returns the data up to where
-    /// it is damaged or cut off.
+    /// it is damaged or cut off, and [`DecodeFailure::Decrypt`] where that returns nothing.
     pub fn decoded_in_full(&self) -> Result<Cow<'a, [u8]>, DecodeFailure> {
         self.check_no_image_filter()?;
-        self.decode(&ImageDecodeParams::default(), Filter::apply_in_full)
+        let data = self.checked_raw_data()?;
+        self.decode(data, &ImageDecodeParams::default(), Filter::apply_in_full)
             .map(|r| r.data)
     }
 
@@ -110,11 +117,12 @@ impl<'a> Stream<'a> {
         &self,
         image_params: &ImageDecodeParams,
     ) -> Result<FilterResult<'a>, DecodeFailure> {
-        self.decode(image_params, Filter::apply)
+        self.decode(self.raw_data(), image_params, Filter::apply)
     }
 
     fn decode(
         &self,
+        data: Cow<'a, [u8]>,
         image_params: &ImageDecodeParams,
         apply: ApplyFilter,
     ) -> Result<FilterResult<'a>, DecodeFailure> {
@@ -125,7 +133,6 @@ impl<'a> Stream<'a> {
             return Err(DecodeFailure::StreamDecode);
         }
 
-        let data = self.raw_data();
         let filters_and_params = self.filters_and_params();
 
         let mut current: Option<FilterResult<'a>> = None;
@@ -307,6 +314,8 @@ pub enum DecodeFailure {
     StreamDecode,
     /// Only the start of a data stream decodes; the rest is damaged or missing.
     Incomplete,
+    /// The data can't be decrypted.
+    Decrypt,
 }
 
 /// The result of applying a filter.

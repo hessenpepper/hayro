@@ -1,6 +1,6 @@
 use crate::{
     ExtractionContext, Unreadable, UnreadablePart, checked_entries, checked_entry, checked_items,
-    resolved_entry,
+    raw_data, resolved_entry,
 };
 use hayro_syntax::Filter;
 use hayro_syntax::object;
@@ -170,7 +170,7 @@ pub(crate) fn write_stream(
     id: Ref,
     ctx: &mut ExtractionContext<'_>,
 ) -> Result<(), Unreadable> {
-    let data = stream.raw_data();
+    let data = raw_data(stream)?;
     let mut obj = chunk.stream(id, &data);
     let dict = stream.dict();
 

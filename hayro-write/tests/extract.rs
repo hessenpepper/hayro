@@ -703,3 +703,64 @@ fn damaged_flate_data_is_copied_unchanged_or_refused() {
         );
     }
 }
+
+/// A stream that can't be decrypted is refused, not copied as an empty one. One that is empty in
+/// the source is copied as that.
+#[test]
+fn a_stream_that_cannot_be_decrypted_is_refused() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../tests/pdfs/custom/encrypted_aes_128.pdf"
+    );
+    let encrypted = std::fs::read(path).unwrap();
+    // The page's content, object 3. The table's offsets no longer hold after an edit, so it is
+    // rebuilt.
+    let find = |needle: &[u8]| {
+        encrypted
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .unwrap()
+    };
+    let start = find(b"<</Length 160>>stream");
+    let end = find(b"endstream");
+    let edited = |stream: &[u8], entry: &[u8]| {
+        let mut pdf = [&encrypted[..start], stream, &encrypted[end..]].concat();
+        let old = b"/Contents 3 0 R";
+        let at = pdf.windows(old.len()).position(|w| w == old).unwrap();
+        pdf.splice(at..at + old.len(), entry.iter().copied());
+        Pdf::new(pdf).unwrap()
+    };
+    let unknown_filter =
+        b"<</Length 32/Filter /Crypt/DecodeParms <</Name /None>>>>stream\r\n0123456789abcdef0123456789abcdef\r\n";
+    let too_short = b"<</Length 8>>stream\r\n01234567\r\n";
+    let empty = b"<</Length 0>>stream\r\n\r\n";
+    let whole = &encrypted[start..end];
+
+    for (query, entry) in [
+        (ExtractionQuery::Page(0), b"/Contents 3 0 R".as_slice()),
+        (ExtractionQuery::XObject(0), b"/Contents 3 0 R"),
+        (ExtractionQuery::Page(0), b"/Contents [3 0 R]"),
+        (ExtractionQuery::Page(0), b"/Annots [3 0 R]"),
+    ] {
+        for stream in [unknown_filter.as_slice(), too_short] {
+            let refused = refusal(&edited(stream, entry), query).unwrap_err();
+            assert_eq!(refused.object, Some(ObjectIdentifier::new(3, 0)));
+            assert_eq!(refused.part, UnreadablePart::Stream);
+        }
+        for stream in [whole, empty] {
+            assert!(refusal(&edited(stream, entry), query).is_ok());
+        }
+    }
+
+    let out = extracted(
+        &edited(whole, b"/Contents 3 0 R"),
+        &[ExtractionQuery::Page(0)],
+    );
+    assert!(
+        out.pages()[0]
+            .page_stream()
+            .unwrap()
+            .windows(2)
+            .any(|w| w == b"BT")
+    );
+}
