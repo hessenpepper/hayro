@@ -389,8 +389,14 @@ impl XRef {
         }
 
         let (mut xref_map, _) = fallback_xref_map(r.data.get(), &r.password);
-        for id in locked.xref_map.keys() {
-            xref_map.entry(*id).or_insert(EntryType::Unreadable);
+        // The scan finds the members of an object stream only if the stream can be read. Any
+        // other object it doesn't find isn't in the file, whatever the table said.
+        for (id, entry) in &locked.xref_map {
+            if let EntryType::ObjStream(stream, _) = entry
+                && xref_map.contains_key(&ObjectIdentifier::new(*stream, 0))
+            {
+                xref_map.entry(*id).or_insert(EntryType::Unreadable);
+            }
         }
         locked.xref_map = xref_map;
         locked.repaired = true;
@@ -548,8 +554,7 @@ struct MapRepr {
 enum EntryType {
     Normal(usize),
     ObjStream(u32, u32),
-    /// The object is there but can't be read, or the file's own table lists it but it can't be
-    /// found.
+    /// The object is there but can't be read.
     Unreadable,
 }
 
@@ -1146,10 +1151,9 @@ mod tests {
         assert_eq!(objects.get::<u32>(3, &ctx), Some(42));
     }
 
-    /// An object that is there but can't be read, one the table lists but the file doesn't have,
-    /// and a bad member of an object stream are unreadable. One the file says nothing of, null
-    /// and empty ones are not. The first read of a broken object rebuilds the table. A file
-    /// without a table can't tell that object 9 was lost.
+    /// An object that is there but can't be read and a bad member of an object stream are
+    /// unreadable. One the file doesn't have, listed in its table (9) or not, null and empty ones
+    /// are not. The first read of a broken object rebuilds the table.
     #[test]
     fn unreadable_objects_are_told_from_absent_ones() {
         let mut pdf = String::from("%PDF-1.7\n");
@@ -1182,11 +1186,52 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        assert_eq!(unreadable(&(pdf.clone() + &table)), [4, 5, 9, 11]);
+        assert_eq!(unreadable(&(pdf.clone() + &table)), [4, 5, 11]);
         assert_eq!(
             unreadable(&(pdf + "trailer\n<< /Root 1 0 R >>\n")),
             [4, 5, 11]
         );
+    }
+
+    /// The members of an object stream that can't be decoded are unreadable, also once reading
+    /// another broken object has rebuilt the table, which finds no members then.
+    #[test]
+    fn members_of_a_broken_object_stream_are_unreadable() {
+        let mut pdf = String::from("%PDF-1.7\n");
+        let mut entries = Vec::from([0_u8; 4]);
+        for (n, body) in [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] >>",
+            "[1.2.3 4]",
+            "<< /Type /ObjStm /N 1 /First 4 /Length 5 /Filter /ASCIIHexDecode >>\nstream\n6 0 7\nendstream",
+        ]
+        .iter()
+        .enumerate()
+        {
+            entries.push(1);
+            entries.extend_from_slice(&(pdf.len() as u16).to_be_bytes());
+            entries.push(0);
+            pdf += &format!("{} 0 obj\n{body}\nendobj\n", n + 1);
+        }
+        entries.extend_from_slice(&[2, 0, 5, 0]);
+        let xref = pdf.len();
+        pdf += &format!(
+            "7 0 obj\n<< /Type /XRef /Size 7 /W [1 2 1] /Root 1 0 R /Length {} >>\nstream\n",
+            entries.len()
+        );
+        let mut pdf = pdf.into_bytes();
+        pdf.extend_from_slice(&entries);
+        pdf.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+
+        let pdf = crate::Pdf::new(pdf).unwrap();
+        let unreadable = |n| pdf.xref().is_unreadable(ObjectIdentifier::new(n, 0));
+        assert!(unreadable(6));
+        assert!(unreadable(4));
+        assert!(unreadable(6));
+        assert!(!unreadable(8));
     }
 
     #[test]

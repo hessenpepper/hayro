@@ -10,6 +10,10 @@ use pdf_writer::Ref;
 
 /// A PDF of `objects`, numbered from 1 (the catalog), with a correct cross-reference table.
 fn pdf(objects: &[&str]) -> Pdf {
+    Pdf::new(pdf_text(objects).into_bytes()).unwrap()
+}
+
+fn pdf_text(objects: &[&str]) -> String {
     let mut out = String::from("%PDF-1.7\n");
     let mut entries = String::new();
     for (i, body) in objects.iter().enumerate() {
@@ -21,7 +25,7 @@ fn pdf(objects: &[&str]) -> Pdf {
         "xref\n0 {size}\n0000000000 65535 f \n{entries}\
          trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
     );
-    Pdf::new(out.into_bytes()).unwrap()
+    out
 }
 
 /// Two pages (objects 3 and 4) whose first has `annots` as its `/Annots`; `rest` follows
@@ -553,4 +557,23 @@ fn a_page_after_an_unreadable_page_tree_node_is_refused() {
         error.to_string(),
         "the page tree can't be read at object 2 0"
     );
+}
+
+/// The file doesn't have object 5, though its table lists it, at object 7. A reference to it is
+/// null, as one to an object that isn't listed either.
+#[test]
+fn a_reference_to_a_listed_object_that_is_not_in_the_file_is_null() {
+    let text = pdf_text(&[
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Annots [5 0 R 4 0 R] /Group 5 0 R >>",
+        "<< /Subtype /Square /AP 5 0 R >>",
+        "<< /Lost true >>",
+    ]);
+    let source = Pdf::new(text.replace("\n5 0 obj", "\n7 0 obj").into_bytes()).unwrap();
+
+    let copied = refusal(&source, ExtractionQuery::Page(0)).unwrap();
+    assert!(copied.contains("/Annots [null 4 0 R]"), "{copied}");
+    assert!(copied.contains("/AP null"), "{copied}");
+    assert!(refusal(&source, ExtractionQuery::XObject(0)).is_ok());
 }
