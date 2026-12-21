@@ -13,8 +13,6 @@
 //! back out as it reads, its references unchanged, so an existing object can be rewritten with
 //! some entries changed. The output is deterministic: the same source and the same objects give
 //! the same bytes.
-//!
-//! Model: claude-opus-5-5 (medium effort, sp-worker) -- designed and written, 2026-10-30.
 
 use hayro_syntax::object::{Dict, MaybeRef, Object};
 use std::fmt::{self, Write as _};
@@ -52,7 +50,7 @@ pub struct Tail {
     /// It is a cross-reference stream (else a table).
     pub stream: bool,
     /// Its trailer's `/Size`: one more than the highest object number.
-    pub size: i32,
+    pub size: u32,
     /// Its trailer's `/Root`, `/Info` and `/ID`, as written.
     pub root: String,
     /// See [`Tail::root`].
@@ -94,8 +92,9 @@ pub fn read_tail(src: &[u8]) -> Result<Tail, UpdateError> {
     Ok(Tail {
         prev,
         stream,
+        // Read as an `i32`, so there is always room for the numbers given after it.
         size: text(b"/Size", digits)
-            .and_then(|s| s.parse().ok())
+            .and_then(|s| s.parse::<i32>().ok()?.try_into().ok())
             .ok_or(UpdateError::Unreadable("no /Size"))?,
         root: text(b"/Root", reference).ok_or(UpdateError::Unreadable("no /Root"))?,
         info: text(b"/Info", reference),
@@ -197,9 +196,9 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 pub struct IncrementalUpdate<'a> {
     src: &'a [u8],
     tail: Tail,
-    next: i32,
+    next: u32,
     /// (number, generation, body without `n g obj` and `endobj`)
-    objects: Vec<(i32, u16, Vec<u8>)>,
+    objects: Vec<(u32, u16, Vec<u8>)>,
 }
 
 impl<'a> IncrementalUpdate<'a> {
@@ -221,7 +220,7 @@ impl<'a> IncrementalUpdate<'a> {
     }
 
     /// A new object number, after the file's highest and those given before.
-    pub fn alloc(&mut self) -> i32 {
+    pub fn alloc(&mut self) -> u32 {
         let n = self.next;
         self.next += 1;
         n
@@ -230,7 +229,7 @@ impl<'a> IncrementalUpdate<'a> {
     /// Writes object `number` (generation `generation`) with `body`, the object without its
     /// `n g obj` and `endobj`: a new one from [`IncrementalUpdate::alloc`], or a new version of
     /// one of the source's. A second write of the same object replaces the first.
-    pub fn write(&mut self, number: i32, generation: u16, body: Vec<u8>) {
+    pub fn write(&mut self, number: u32, generation: u16, body: Vec<u8>) {
         match self
             .objects
             .iter_mut()
@@ -258,7 +257,7 @@ impl<'a> IncrementalUpdate<'a> {
             out.push(b'\n');
         }
         objects.sort_by_key(|o| o.0);
-        let mut offsets: Vec<(i32, u16, usize)> = Vec::new();
+        let mut offsets: Vec<(u32, u16, usize)> = Vec::new();
         for (n, g, body) in &objects {
             offsets.push((*n, *g, out.len()));
             out.extend_from_slice(format!("{n} {g} obj\n").as_bytes());
@@ -315,10 +314,10 @@ impl<'a> IncrementalUpdate<'a> {
 }
 
 /// The entries in runs of consecutive object numbers.
-fn runs(offsets: &[(i32, u16, usize)]) -> Vec<Vec<(i32, u16, usize)>> {
+fn runs(offsets: &[(u32, u16, usize)]) -> Vec<Vec<(u32, u16, usize)>> {
     let mut sorted = offsets.to_vec();
     sorted.sort_by_key(|o| o.0);
-    let mut out: Vec<Vec<(i32, u16, usize)>> = Vec::new();
+    let mut out: Vec<Vec<(u32, u16, usize)>> = Vec::new();
     for o in sorted {
         match out.last_mut() {
             Some(run) if run.last().is_some_and(|l| l.0 + 1 == o.0) => run.push(o),
@@ -496,8 +495,8 @@ mod tests {
         let mut checked = 0;
         while let Some(head) = lines.next() {
             let mut h = head.split_whitespace();
-            let first: i32 = h.next().unwrap().parse().unwrap();
-            let count: i32 = h.next().unwrap().parse().unwrap();
+            let first: u32 = h.next().unwrap().parse().unwrap();
+            let count: u32 = h.next().unwrap().parse().unwrap();
             for n in first..first + count {
                 let entry = lines.next().unwrap();
                 let off: usize = entry[..10].parse().unwrap();
@@ -517,7 +516,7 @@ mod tests {
         let section = &pdf[tail.prev..];
         let head = String::from_utf8_lossy(&section[..find(section, b"stream").unwrap()]);
         let index = &head[head.find("/Index [").unwrap() + 8..];
-        let index: Vec<i32> = index[..index.find(']').unwrap()]
+        let index: Vec<u32> = index[..index.find(']').unwrap()]
             .split_whitespace()
             .map(|s| s.parse().unwrap())
             .collect();
@@ -573,6 +572,38 @@ mod tests {
         let at = src.windows(7).rposition(|w| w == b"trailer").unwrap();
         src.splice(at + 7..at + 7, b"\n<< /Encrypt 9 0 R >>".iter().copied());
         assert_eq!(read_tail(&src).unwrap_err(), UpdateError::Encrypted);
+
+        let mut src = stream_pdf();
+        let at = find(&src, b"/Root 1 0 R").unwrap();
+        src.splice(at..at, b"/Encrypt 9 0 R ".iter().copied());
+        assert_eq!(read_tail(&src).unwrap_err(), UpdateError::Encrypted);
+        assert_eq!(
+            IncrementalUpdate::new(&src).unwrap_err(),
+            UpdateError::Encrypted
+        );
+    }
+
+    /// The source with its trailer's `/Size 5` given as `size`.
+    fn with_size(size: &str) -> Vec<u8> {
+        let mut src = table_pdf();
+        let at = find(&src, b"/Size 5").unwrap();
+        src.splice(at + 6..at + 7, size.bytes());
+        src
+    }
+
+    /// The largest `/Size` accepted leaves room for new numbers; a larger one is refused.
+    #[test]
+    fn numbers_after_the_largest_size() {
+        let src = with_size("2147483647");
+        let mut up = IncrementalUpdate::new(&src).unwrap();
+        assert_eq!((up.alloc(), up.alloc()), (2_147_483_647, 2_147_483_648));
+
+        for size in ["2147483648", "4294967295", "4294967296"] {
+            assert_eq!(
+                read_tail(&with_size(size)).unwrap_err(),
+                UpdateError::Unreadable("no /Size")
+            );
+        }
     }
 
     /// No objects: the source as it was.
