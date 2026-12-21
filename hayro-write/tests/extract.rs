@@ -3,7 +3,9 @@
 use hayro_syntax::Pdf;
 use hayro_syntax::object::dict::keys::{ANNOTS, DEST, P, PARENT, POPUP, SUBTYPE, TYPE};
 use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Null, ObjRef, Object, ObjectIdentifier};
-use hayro_write::{ChunkSettings, ExtractionError, ExtractionQuery, UnreadableItem, extract};
+use hayro_write::{
+    ChunkSettings, ExtractionError, ExtractionQuery, Unreadable, UnreadablePart, extract,
+};
 use pdf_writer::Ref;
 
 /// A PDF of `objects`, numbered from 1 (the catalog), with a correct cross-reference table.
@@ -176,7 +178,7 @@ fn an_xobject_has_no_annotations() {
 }
 
 /// What extracting the first page as `query` says of the array it can't copy, or the chunk.
-fn refusal(source: &Pdf, query: ExtractionQuery) -> Result<String, UnreadableItem> {
+fn refusal(source: &Pdf, query: ExtractionQuery) -> Result<String, Unreadable> {
     let mut next = Ref::new(1);
     match extract(
         source,
@@ -185,7 +187,7 @@ fn refusal(source: &Pdf, query: ExtractionQuery) -> Result<String, UnreadableIte
         &[query],
     ) {
         Ok(result) => Ok(String::from_utf8_lossy(result.chunk.as_bytes()).into_owned()),
-        Err(ExtractionError::UnreadableItem(item)) => Err(item),
+        Err(ExtractionError::Unreadable(what)) => Err(what),
         Err(e) => panic!("{e}"),
     }
 }
@@ -196,9 +198,9 @@ fn refusal(source: &Pdf, query: ExtractionQuery) -> Result<String, UnreadableIte
 fn an_array_with_an_unreadable_item_is_refused() {
     let page = ExtractionQuery::Page(0);
     let bad = |object, index| {
-        Err(UnreadableItem {
+        Err(Unreadable {
             object: Some(ObjectIdentifier::new(object, 0)),
-            index,
+            part: UnreadablePart::Item(index),
         })
     };
 
@@ -234,7 +236,7 @@ fn an_array_with_an_unreadable_item_is_refused() {
     assert!(copied.contains("/Rect [10 10 50 50]"), "{copied}");
 
     assert_eq!(
-        bad(3, 1).map_err(|e: UnreadableItem| ExtractionError::from(e).to_string()),
+        bad(3, 1).map_err(|e: Unreadable| ExtractionError::from(e).to_string()),
         Err::<String, _>("item 2 of an array in object 3 0 can't be read".to_string())
     );
 }
@@ -255,9 +257,109 @@ fn an_unreadable_item_in_the_page_is_refused_for_both_queries() {
             "<< /Length 3 >>\nstream\n1 w\nendstream",
         ]);
         for query in [ExtractionQuery::Page(0), ExtractionQuery::XObject(0)] {
-            let item = refusal(&source, query).unwrap_err();
-            assert_eq!(item.object, Some(ObjectIdentifier::new(3, 0)), "{entry}");
-            assert_eq!(item.index, 1, "{entry}");
+            let what = refusal(&source, query).unwrap_err();
+            assert_eq!(what.object, Some(ObjectIdentifier::new(3, 0)), "{entry}");
+            assert_eq!(what.part, UnreadablePart::Item(1), "{entry}");
         }
+    }
+}
+
+/// A PDF whose one page (object 3) has `page`, whose page tree root (object 2) has `root`;
+/// `rest` follows from object 4.
+fn one_page(root: &str, page: &str, rest: &[&str]) -> Pdf {
+    let root = format!("<< /Type /Pages /Kids [3 0 R] /Count 1 {root} >>");
+    let page = format!("<< /Type /Page /Parent 2 0 R {page} >>");
+    let mut objects = vec!["<< /Type /Catalog /Pages 2 0 R >>", &root, &page];
+    objects.extend(rest);
+    pdf(&objects)
+}
+
+fn unreadable_entry(object: u32, key: &str) -> Unreadable {
+    Unreadable {
+        object: Some(ObjectIdentifier::new(object, 0)),
+        part: UnreadablePart::Entry(key.into()),
+    }
+}
+
+/// A dictionary value that can't be read fails the extraction, wherever the dictionary is.
+#[test]
+fn a_dictionary_with_an_unreadable_value_is_refused() {
+    let page = ExtractionQuery::Page(0);
+    let square =
+        |entries: &str| two_pages("[5 0 R]", &[&format!("<< /Subtype /Square {entries} >>")]);
+
+    assert_eq!(
+        refusal(&square("/F --1 /T (a)"), page),
+        Err(unreadable_entry(5, "F"))
+    );
+    assert_eq!(
+        refusal(&square("/BS [<< /W --1 >>]"), page),
+        Err(unreadable_entry(5, "W"))
+    );
+    let stream =
+        "<< /Length 1 /Filter [/Crypt /ASCIIHexDecode] /DecodeParms --1 >>\nstream\nx\nendstream";
+    assert_eq!(
+        refusal(&two_pages("[5 0 R]", &[stream]), page),
+        Err(unreadable_entry(5, "DecodeParms"))
+    );
+    assert_eq!(
+        refusal(&two_pages("--1", &[]), page),
+        Err(unreadable_entry(3, "Annots"))
+    );
+    assert_eq!(
+        unreadable_entry(5, "F").to_string(),
+        "the value of /F in object 5 0 can't be read"
+    );
+
+    // `/Metadata` is never copied, so it need not be readable.
+    let copied = refusal(&square("/F -1 /Metadata --1"), page).unwrap();
+    assert!(copied.contains("/F -1"), "{copied}");
+    assert!(!copied.contains("/Metadata"), "{copied}");
+}
+
+/// What a page has, or inherits from the page tree, must be readable for both queries. The
+/// nearest value counts, so one above it is not looked at.
+#[test]
+fn a_page_with_an_unreadable_attribute_is_refused_for_both_queries() {
+    let queries = [ExtractionQuery::Page(0), ExtractionQuery::XObject(0)];
+    for key in ["Resources", "MediaBox", "CropBox", "Rotate"] {
+        let bad = format!("/{key} --1");
+        for query in queries {
+            assert_eq!(
+                refusal(&one_page("", &bad, &[]), query),
+                Err(unreadable_entry(3, key))
+            );
+            assert_eq!(
+                refusal(&one_page(&bad, "", &[]), query),
+                Err(unreadable_entry(2, key))
+            );
+            assert_eq!(
+                refusal(&one_page(&bad, &format!("/{key} null"), &[]), query),
+                Err(unreadable_entry(2, key))
+            );
+        }
+    }
+    for query in queries {
+        for (entry, key) in [
+            ("/Group --1", "Group"),
+            ("/Contents --1", "Contents"),
+            ("/Resources << /Font --1 >>", "Font"),
+            ("/Resources << /Font << /F1 --1 >> >>", "F1"),
+        ] {
+            assert_eq!(
+                refusal(&one_page("", entry, &[]), query),
+                Err(unreadable_entry(3, key))
+            );
+        }
+        let what = refusal(&one_page("/MediaBox [0 0 --1 100]", "", &[]), query).unwrap_err();
+        assert_eq!(what.object, Some(ObjectIdentifier::new(2, 0)));
+        assert_eq!(what.part, UnreadablePart::Item(2));
+
+        let own = one_page(
+            "/Rotate --1 /MediaBox --1",
+            "/Rotate 90 /MediaBox [0 0 9 9]",
+            &[],
+        );
+        assert!(refusal(&own, query).is_ok());
     }
 }

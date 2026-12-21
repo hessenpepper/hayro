@@ -14,7 +14,7 @@
 //! some entries changed. The output is deterministic: the same source and the same objects give
 //! the same bytes.
 
-use crate::{UnreadableItem, checked_items};
+use crate::{Unreadable, checked_entries, checked_items};
 use hayro_syntax::object::{Dict, MaybeRef, Object};
 use std::fmt::{self, Write as _};
 
@@ -27,13 +27,13 @@ pub enum UpdateError {
     Encrypted,
     /// An object to be written out contains a stream where only a direct object can be.
     StreamInDirectObject,
-    /// An array to be written out has an item that can't be read.
-    UnreadableItem(UnreadableItem),
+    /// Something to be written out can't be read.
+    UnreadableObject(Unreadable),
 }
 
-impl From<UnreadableItem> for UpdateError {
-    fn from(item: UnreadableItem) -> Self {
-        Self::UnreadableItem(item)
+impl From<Unreadable> for UpdateError {
+    fn from(what: Unreadable) -> Self {
+        Self::UnreadableObject(what)
     }
 }
 
@@ -45,7 +45,7 @@ impl fmt::Display for UpdateError {
             Self::StreamInDirectObject => {
                 f.write_str("the PDF has a stream where a direct object is")
             }
-            Self::UnreadableItem(item) => item.fmt(f),
+            Self::UnreadableObject(what) => what.fmt(f),
         }
     }
 }
@@ -392,7 +392,8 @@ fn all_or_nothing(
 }
 
 /// `o` as it reads, its references unchanged (strings as hex). A stream is refused, since it can
-/// only be an object of its own, and so is an array with an item that can't be read. This and
+/// only be an object of its own, and so is an object with an array item or a
+/// dictionary value that can't be read. This and
 /// the functions below leave `out` as it was when they fail.
 pub fn write_object(out: &mut String, o: &Object<'_>) -> Result<(), UpdateError> {
     all_or_nothing(out, |out| write_object_inner(out, o))
@@ -437,18 +438,18 @@ pub fn write_dict(out: &mut String, d: &Dict<'_>, skip: &[&[u8]]) -> Result<(), 
     })
 }
 
-/// `d`'s entries, each after a space, those named in `skip` left out (for a dictionary whose
-/// other entries the caller adds).
+/// `d`'s entries, each after a space, those named in `skip` left out, readable or not (for a
+/// dictionary whose other entries the caller adds).
 pub fn write_entries(out: &mut String, d: &Dict<'_>, skip: &[&[u8]]) -> Result<(), UpdateError> {
     all_or_nothing(out, |out| {
-        for (k, v) in d.entries() {
+        for (k, v) in checked_entries(d) {
             if skip.contains(&k.as_ref()) {
                 continue;
             }
             out.push(' ');
             *out += &name(k.as_ref());
             out.push(' ');
-            write_maybe(out, &v)?;
+            write_maybe(out, &v?)?;
         }
         Ok(())
     })
@@ -457,6 +458,7 @@ pub fn write_entries(out: &mut String, d: &Dict<'_>, skip: &[&[u8]]) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::UnreadablePart;
     use hayro_syntax::Pdf;
     use hayro_syntax::object::ObjectIdentifier;
 
@@ -777,9 +779,9 @@ mod tests {
         let pdf = Pdf::new(src).unwrap();
         let object = |n| -> Object<'_> { pdf.xref().get(ObjectIdentifier::new(n, 0)).unwrap() };
         let refused = |n| {
-            Err(UpdateError::UnreadableItem(UnreadableItem {
+            Err(UpdateError::UnreadableObject(Unreadable {
                 object: Some(ObjectIdentifier::new(n, 0)),
-                index: 1,
+                part: UnreadablePart::Item(1),
             }))
         };
 
@@ -800,6 +802,43 @@ mod tests {
         write_entries(&mut out, &dict, &[b"B"]).unwrap();
         write_object(&mut out, &object(7)).unwrap();
         assert_eq!(out, "before /A 1[1 -1 2]");
+    }
+
+    /// A dictionary with a value that can't be read is refused by its object's number and the
+    /// key, and `out` stays as it was. The caller can still leave that entry out.
+    #[test]
+    fn refuses_a_dictionary_with_an_unreadable_value() {
+        let src = table_pdf();
+        let mut up = IncrementalUpdate::new(&src).unwrap();
+        let id = up.alloc();
+        up.write(id, 0, b"<< /A 1 /B [<< /C --1 /D 2 >>] >>".to_vec());
+        let id = up.alloc();
+        up.write(id, 0, b"<< /A --1 /B 2 >>".to_vec());
+        let src = up.finish();
+        let pdf = Pdf::new(src).unwrap();
+        let object = |n| -> Object<'_> { pdf.xref().get(ObjectIdentifier::new(n, 0)).unwrap() };
+        let refused = |n, key: &str| {
+            Err(UpdateError::UnreadableObject(Unreadable {
+                object: Some(ObjectIdentifier::new(n, 0)),
+                part: UnreadablePart::Entry(key.into()),
+            }))
+        };
+
+        let mut out = String::from("before");
+        assert_eq!(write_object(&mut out, &object(5)), refused(5, "C"));
+        let Object::Dict(dict) = object(6) else {
+            panic!("object 6 is a dictionary")
+        };
+        assert_eq!(write_dict(&mut out, &dict, &[]), refused(6, "A"));
+        assert_eq!(write_entries(&mut out, &dict, &[]), refused(6, "A"));
+        assert_eq!(out, "before");
+        assert_eq!(
+            write_object(&mut out, &object(6)).unwrap_err().to_string(),
+            "the value of /A in object 6 0 can't be read"
+        );
+
+        write_dict(&mut out, &dict, &[b"A"]).unwrap();
+        assert_eq!(out, "before<< /B 2>>");
     }
 
     #[test]

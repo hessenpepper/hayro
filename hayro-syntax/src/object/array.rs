@@ -2,7 +2,7 @@
 
 use crate::object::macros::object;
 use crate::object::r#ref::MaybeRef;
-use crate::object::{FromBytes, Object, ObjectIdentifier, ObjectLike};
+use crate::object::{FromBytes, Object, ObjectIdentifier, ObjectLike, UnreadableObject};
 use crate::reader::Reader;
 use crate::reader::{Readable, ReaderContext, ReaderExt, Skippable};
 use alloc::vec::Vec;
@@ -182,18 +182,6 @@ impl<'a> Iterator for ArrayIter<'a> {
             .read_with_context::<MaybeRef<Object<'_>>>(&self.ctx)
     }
 }
-
-/// An object of an array that can't be read.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub struct UnreadableObject;
-
-impl Display for UnreadableObject {
-    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
-        f.write_str("unreadable object")
-    }
-}
-
-impl core::error::Error for UnreadableObject {}
 
 /// An iterator over the items of an array that reports the unreadable ones; see
 /// [`Array::checked_iter`].

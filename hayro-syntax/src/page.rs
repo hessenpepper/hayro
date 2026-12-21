@@ -85,6 +85,7 @@ pub struct Page<'a> {
     rotation: Rotation,
     page_streams: OnceLock<Option<Box<[u8]>>>,
     resources: Resources<'a>,
+    ancestors: Vec<Dict<'a>>,
     ctx: ReaderContext<'a>,
 }
 
@@ -118,6 +119,12 @@ impl<'a> Page<'a> {
                 .map(Vec::into_boxed_slice)
             })
             .as_deref()
+    }
+
+    /// The nodes of the page tree above the page, from the root down. The page inherits from
+    /// them. Empty for a page found without the page tree.
+    pub fn ancestors(&self) -> &[Dict<'a>] {
+        &self.ancestors
     }
 
     /// Get the resources of the page.
@@ -278,6 +285,7 @@ impl<'a> Page<'a> {
             rotation,
             page_streams: OnceLock::new(),
             resources,
+            ancestors: ctx.ancestors.clone(),
             ctx: reader_ctx.clone(),
         })
     }
@@ -438,6 +446,7 @@ struct PagesContext<'a> {
     crop_box: Option<Rect>,
     rotate: Option<i32>,
     resources: Dict<'a>,
+    ancestors: Vec<Dict<'a>>,
 }
 
 impl PagesContext<'_> {
@@ -447,6 +456,7 @@ impl PagesContext<'_> {
             crop_box: None,
             rotate: None,
             resources: Dict::empty(),
+            ancestors: Vec::new(),
         }
     }
 }
@@ -520,6 +530,7 @@ impl<'a> PageTreeFrame<'a> {
         if let Some(resources) = dict.get::<Dict<'a>>(RESOURCES) {
             ctx.resources = resources;
         }
+        ctx.ancestors.push(dict.clone());
 
         Some(Self {
             kids: dict.get::<Array<'a>>(KIDS)?.raw_iter(),
@@ -532,9 +543,8 @@ impl<'a> PageTreeFrame<'a> {
 mod tests {
     use super::{Page, Rotation};
     use crate::Pdf;
-    use crate::object::array::UnreadableObject;
     use crate::object::dict::keys::CONTENTS;
-    use crate::object::{Array, MaybeRef, Object};
+    use crate::object::{Array, MaybeRef, Object, UnreadableObject};
     use alloc::format;
     use alloc::string::String;
     use alloc::vec::Vec;

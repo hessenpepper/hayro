@@ -241,6 +241,18 @@ impl<'a, T: Readable<'a>> FromBytes<'a> for T {
     }
 }
 
+/// An object that is there but can't be read, such as `--1`.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct UnreadableObject;
+
+impl Display for UnreadableObject {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        f.write_str("unreadable object")
+    }
+}
+
+impl core::error::Error for UnreadableObject {}
+
 /// An identifier for a PDF object.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub struct ObjectIdentifier {

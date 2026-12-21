@@ -16,14 +16,15 @@ use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use hayro_syntax::object;
 use hayro_syntax::object::dict::keys::{
-    ANNOTS, COLORSPACE, CONTENTS, EXT_G_STATE, FONT, GROUP, PAGE, PAGES, PATTERN, PROPERTIES,
-    SHADING, TYPE, XOBJECT,
+    ANNOTS, COLORSPACE, CONTENTS, CROP_BOX, EXT_G_STATE, FONT, GROUP, MEDIA_BOX, PAGE, PAGES,
+    PATTERN, PROPERTIES, RESOURCES, ROTATE, SHADING, TYPE, XOBJECT,
 };
 use hayro_syntax::object::{MaybeRef, ObjRef, Object, ObjectIdentifier};
 use hayro_syntax::page::{Page, Resources, Rotation};
 use pdf_writer::{Chunk, Filter, Finish, Name, Rect, Ref};
 use rustc_hash::FxHashMap;
 use std::fmt;
+use std::iter;
 use std::ops::Deref;
 
 pub use hayro_syntax;
@@ -31,8 +32,8 @@ use hayro_syntax::Pdf;
 pub use pdf_writer;
 pub use pdf_writer::Settings as ChunkSettings;
 
-/// Apply the extraction queries to the given PDF and return the results. An array with an item
-/// that can't be read, in anything the queries copy, fails the whole extraction.
+/// Apply the extraction queries to the given PDF and return the results. An array item or a
+/// dictionary value that can't be read, in anything the queries copy, fails the whole extraction.
 pub fn extract(
     pdf: &Pdf,
     new_ref: &mut dyn FnMut() -> Ref,
@@ -48,6 +49,8 @@ pub fn extract(
         let page = pages
             .get(page_index)
             .ok_or(ExtractionError::InvalidPageIndex(page_index))?;
+
+        check_attributes(page, pdf)?;
 
         let root_ref = ctx.new_ref();
 
@@ -99,44 +102,56 @@ pub struct ExtractionResult {
 }
 
 /// An error that occurred during page extraction.
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtractionError {
     /// An invalid page index was given.
     InvalidPageIndex(usize),
-    /// An array to be copied has an item that can't be read.
-    UnreadableItem(UnreadableItem),
+    /// Something to be copied can't be read.
+    Unreadable(Unreadable),
 }
 
 impl fmt::Display for ExtractionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidPageIndex(index) => write!(f, "the PDF has no page {}", index + 1),
-            Self::UnreadableItem(item) => item.fmt(f),
+            Self::Unreadable(what) => what.fmt(f),
         }
     }
 }
 
 impl std::error::Error for ExtractionError {}
 
-impl From<UnreadableItem> for ExtractionError {
-    fn from(item: UnreadableItem) -> Self {
-        Self::UnreadableItem(item)
+impl From<Unreadable> for ExtractionError {
+    fn from(what: Unreadable) -> Self {
+        Self::Unreadable(what)
     }
 }
 
-/// An array item that can't be read, such as `--1`. The array is refused, since a copy could
-/// only leave the item out or end before it, which changes what the array means.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub struct UnreadableItem {
-    /// The indirect object the array is, or is part of, if it has one.
+/// Something in the source that is there but can't be read, such as `--1`. What holds it is
+/// refused, since a copy without it could mean something else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unreadable {
+    /// The indirect object it is in, if it is in one.
     pub object: Option<ObjectIdentifier>,
-    /// The item's index in the array.
-    pub index: usize,
+    /// What of the object can't be read.
+    pub part: UnreadablePart,
 }
 
-impl fmt::Display for UnreadableItem {
+/// What of an object can't be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnreadablePart {
+    /// The item of an array with this index.
+    Item(usize),
+    /// The value of a dictionary's entry with this key.
+    Entry(String),
+}
+
+impl fmt::Display for Unreadable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "item {} of an array", self.index + 1)?;
+        match &self.part {
+            UnreadablePart::Item(index) => write!(f, "item {} of an array", index + 1)?,
+            UnreadablePart::Entry(key) => write!(f, "the value of /{key}")?,
+        }
         if let Some(object) = self.object {
             write!(f, " in object {} {}", object.obj_number, object.gen_number)?;
         }
@@ -144,18 +159,94 @@ impl fmt::Display for UnreadableItem {
     }
 }
 
-impl std::error::Error for UnreadableItem {}
+impl std::error::Error for Unreadable {}
 
 /// The items of `array`, for copying it. `raw_iter` would end at an item that can't be read, as
 /// if the array did.
 fn checked_items<'a>(
     array: &object::Array<'a>,
-) -> impl Iterator<Item = Result<MaybeRef<Object<'a>>, UnreadableItem>> {
+) -> impl Iterator<Item = Result<MaybeRef<Object<'a>>, Unreadable>> {
     let object = array.obj_id();
-    array
-        .checked_iter()
-        .enumerate()
-        .map(move |(index, item)| item.map_err(|_| UnreadableItem { object, index }))
+    array.checked_iter().enumerate().map(move |(index, item)| {
+        item.map_err(|_| Unreadable {
+            object,
+            part: UnreadablePart::Item(index),
+        })
+    })
+}
+
+/// The entries of `dict`, for copying it. `Dict::entries` would leave out a value that can't be
+/// read.
+fn checked_entries<'a>(
+    dict: &object::Dict<'a>,
+) -> impl Iterator<Item = (object::Name<'a>, Result<MaybeRef<Object<'a>>, Unreadable>)> {
+    dict.checked_entries().map(|(key, value)| {
+        let value = value.map_err(|_| unreadable_entry(dict, &key));
+        (key, value)
+    })
+}
+
+/// The entry of `dict` with this key, as [`checked_entries`] gives it.
+fn checked_entry<'a>(
+    dict: &object::Dict<'a>,
+    key: &[u8],
+) -> Result<Option<MaybeRef<Object<'a>>>, Unreadable> {
+    dict.checked_entry(key)
+        .transpose()
+        .map_err(|_| unreadable_entry(dict, key))
+}
+
+fn unreadable_entry(dict: &object::Dict<'_>, key: &[u8]) -> Unreadable {
+    Unreadable {
+        object: dict.obj_id(),
+        part: UnreadablePart::Entry(String::from_utf8_lossy(key).into_owned()),
+    }
+}
+
+/// Checks the attributes `page` may inherit: the first value from the page up the page tree must
+/// be readable, and an array's items too. `Page` itself reads past one that isn't, to the next
+/// node or the default.
+fn check_attributes(page: &Page<'_>, pdf: &Pdf) -> Result<(), Unreadable> {
+    for key in [RESOURCES, MEDIA_BOX, CROP_BOX, ROTATE] {
+        for node in iter::once(page.raw()).chain(page.ancestors().iter().rev()) {
+            let Some(value) = resolved_entry(node, key, pdf)? else {
+                continue;
+            };
+            match value {
+                Object::Array(array) => {
+                    for item in checked_items(&array) {
+                        item?;
+                    }
+                }
+                Object::Dict(resources) if key == RESOURCES => {
+                    for (category, _) in RESOURCE_CATEGORIES {
+                        resolved_entry(&resources, category, pdf)?;
+                    }
+                }
+                _ => {}
+            }
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The object `dict`'s entry with this key is or refers to, `None` if that is null.
+fn resolved_entry<'a>(
+    dict: &object::Dict<'a>,
+    key: &[u8],
+    pdf: &'a Pdf,
+) -> Result<Option<Object<'a>>, Unreadable> {
+    Ok(checked_entry(dict, key)?.and_then(|value| resolve(value, pdf)))
+}
+
+/// The object `value` is or refers to, `None` if that is null.
+fn resolve<'a>(value: MaybeRef<Object<'a>>, pdf: &'a Pdf) -> Option<Object<'a>> {
+    let object = match value {
+        MaybeRef::Ref(r) => pdf.xref().get(r.into())?,
+        MaybeRef::NotRef(object) => object,
+    };
+    (!matches!(object, Object::Null(_))).then_some(object)
 }
 
 struct ExtractionContext<'a> {
@@ -216,7 +307,7 @@ fn write_xobject(
     xobj_ref: Ref,
     chunk: &mut Chunk,
     ctx: &mut ExtractionContext<'_>,
-) -> Result<(), UnreadableItem> {
+) -> Result<(), Unreadable> {
     let encoded_stream = encoded_content(page)?;
     let mut x_object = chunk.form_xobject(xobj_ref, &encoded_stream);
     x_object.filter(Filter::FlateDecode);
@@ -231,7 +322,7 @@ fn write_xobject(
 
     let raw_dict = page.raw();
 
-    if let Some(group) = raw_dict.get_raw::<Object<'_>>(GROUP) {
+    if let Some(group) = checked_entry(raw_dict, GROUP)? {
         group.write_direct(x_object.insert(Name(GROUP)), ctx)?;
     }
 
@@ -245,7 +336,7 @@ fn write_page(
     page_idx: usize,
     chunk: &mut Chunk,
     ctx: &mut ExtractionContext<'_>,
-) -> Result<(), UnreadableItem> {
+) -> Result<(), Unreadable> {
     // Only content streams are shared: Acrobat rejects duplicate page references in the page tree.
     let stream_ref = if let Some(cached) = ctx.cached_content_streams.get(&page_idx) {
         *cached
@@ -276,11 +367,11 @@ fn write_page(
 
     let raw_dict = page.raw();
 
-    if let Some(group) = raw_dict.get_raw::<Object<'_>>(GROUP) {
+    if let Some(group) = checked_entry(raw_dict, GROUP)? {
         group.write_direct(pdf_page.insert(Name(GROUP)), ctx)?;
     }
 
-    if let Some(annots) = raw_dict.get_raw::<Object<'_>>(ANNOTS) {
+    if let Some(annots) = checked_entry(raw_dict, ANNOTS)? {
         annots.write_direct(pdf_page.insert(Name(ANNOTS)), ctx)?;
     }
 
@@ -293,7 +384,7 @@ fn write_page(
 fn write_dependencies(
     chunk: &mut Chunk,
     ctx: &mut ExtractionContext<'_>,
-) -> Result<(), UnreadableItem> {
+) -> Result<(), Unreadable> {
     while let Some(ref_) = ctx.to_visit_refs.pop() {
         if let Some(object) = ctx.pdf.xref().get::<Object<'_>>(ref_.into())
             && let Some(new_ref) = ctx.map_ref(ref_)
@@ -306,7 +397,8 @@ fn write_dependencies(
 
 /// The page's content streams as one compressed stream. `Page::page_stream` ends at a `/Contents`
 /// item that can't be read, so the array is checked first.
-fn encoded_content(page: &Page<'_>) -> Result<Vec<u8>, UnreadableItem> {
+fn encoded_content(page: &Page<'_>) -> Result<Vec<u8>, Unreadable> {
+    checked_entry(page.raw(), CONTENTS)?;
     if let Some(array) = page.raw().get::<object::Array<'_>>(CONTENTS) {
         for item in checked_items(&array) {
             item?;
@@ -323,26 +415,32 @@ fn deflate_encode(data: &[u8]) -> Vec<u8> {
     e.finish().unwrap()
 }
 
+/// The resource categories that are copied, and where [`Resources`] has each.
+const RESOURCE_CATEGORIES: [(&[u8], ResourceCategory); 7] = [
+    (EXT_G_STATE, |r| &r.ext_g_states),
+    (SHADING, |r| &r.shadings),
+    (PATTERN, |r| &r.patterns),
+    (XOBJECT, |r| &r.x_objects),
+    (COLORSPACE, |r| &r.color_spaces),
+    (FONT, |r| &r.fonts),
+    (PROPERTIES, |r| &r.properties),
+];
+
+type ResourceCategory = for<'r, 'a> fn(&'r Resources<'a>) -> &'r object::Dict<'a>;
+
 // Written even when empty: /Resources is required and nothing can be inherited.
 fn serialize_resources(
     resources: &Resources<'_>,
     ctx: &mut ExtractionContext<'_>,
     mut output: pdf_writer::writers::Resources<'_>,
-) -> Result<(), UnreadableItem> {
-    for (dict, key) in [
-        (&resources.ext_g_states, EXT_G_STATE),
-        (&resources.shadings, SHADING),
-        (&resources.patterns, PATTERN),
-        (&resources.x_objects, XOBJECT),
-        (&resources.color_spaces, COLORSPACE),
-        (&resources.fonts, FONT),
-        (&resources.properties, PROPERTIES),
-    ] {
+) -> Result<(), Unreadable> {
+    for (key, category) in RESOURCE_CATEGORIES {
+        let dict = category(resources);
         if !dict.is_empty() {
             let mut output = output.insert(Name(key)).dict();
 
-            for (name, obj) in dict.entries() {
-                obj.write_direct(output.insert(Name(name.deref())), ctx)?;
+            for (name, obj) in checked_entries(dict) {
+                obj?.write_direct(output.insert(Name(name.deref())), ctx)?;
             }
         }
     }

@@ -2,7 +2,7 @@
 
 use crate::object::macros::object;
 use crate::object::r#ref::{MaybeRef, ObjRef};
-use crate::object::{Name, ObjectIdentifier};
+use crate::object::{Name, ObjectIdentifier, UnreadableObject};
 use crate::object::{Object, ObjectLike};
 use crate::reader::Reader;
 use crate::reader::{Readable, ReaderContext, ReaderExt, Skippable};
@@ -70,14 +70,36 @@ impl<'a> Dict<'a> {
         self.offsets().iter().map(|(key, _)| key.clone())
     }
 
-    /// An iterator over all entries in the dictionary, sorted by key.
+    /// An iterator over all entries in the dictionary, sorted by key. An entry whose value can't
+    /// be read is left out; [`Dict::checked_entries`] reports it.
     pub fn entries(&self) -> impl Iterator<Item = (Name<'a>, MaybeRef<Object<'a>>)> + '_ {
+        self.checked_entries()
+            .filter_map(|(key, value)| Some((key, value.ok()?)))
+    }
+
+    /// An iterator over all entries in the dictionary, sorted by key, that reports a value that
+    /// can't be read, such as `--1`.
+    pub fn checked_entries(
+        &self,
+    ) -> impl Iterator<Item = (Name<'a>, Result<MaybeRef<Object<'a>>, UnreadableObject>)> + '_ {
         let mut sorted_keys = self.keys().collect::<Vec<_>>();
         sorted_keys.sort_by(|n1, n2| n1.as_ref().cmp(n2.as_ref()));
         sorted_keys.dedup_by(|n1, n2| n1.as_ref() == n2.as_ref());
-        sorted_keys
-            .into_iter()
-            .filter_map(|k| self.get_raw(k.as_ref()).map(|obj| (k, obj)))
+        sorted_keys.into_iter().filter_map(|key| {
+            let value = self.checked_entry(key.as_ref())?;
+            Some((key, value))
+        })
+    }
+
+    /// Return the raw entry for a specific key, or an error if the entry is there but its value
+    /// can't be read.
+    pub fn checked_entry(
+        &self,
+        key: impl AsRef<[u8]>,
+    ) -> Option<Result<MaybeRef<Object<'a>>, UnreadableObject>> {
+        let key = key.as_ref();
+        self.contains_key(key)
+            .then(|| self.get_raw(key).ok_or(UnreadableObject))
     }
 
     /// Return the object identifier of the dict, if it's an indirect object.
@@ -995,7 +1017,7 @@ mod tests {
     use crate::object::dict::{Dict, InlineImageDict};
     use crate::object::string;
     use crate::object::{FromBytes, Number};
-    use crate::object::{Name, ObjRef};
+    use crate::object::{Name, ObjRef, UnreadableObject};
     use crate::reader::Reader;
     use crate::reader::{ReaderContext, ReaderExt};
 
@@ -1171,5 +1193,22 @@ mod tests {
         let dict = Dict::from_bytes(b"<< /A <<>>stream /B true >>").unwrap();
         let _ = dict.entries().count();
         let _ = format!("{dict:?}");
+    }
+
+    #[test]
+    fn checked_entries_report_an_unreadable_value() {
+        let dict = Dict::from_bytes(b"<< /C 3 /B --1 /A 1 >>").unwrap();
+        let checked: Vec<_> = dict
+            .checked_entries()
+            .map(|(key, value)| (key.as_str().to_string(), value.is_ok()))
+            .collect();
+        assert_eq!(
+            checked,
+            [("A", true), ("B", false), ("C", true)].map(|(key, ok)| (key.to_string(), ok))
+        );
+
+        assert_eq!(dict.checked_entry(b"B"), Some(Err(UnreadableObject)));
+        assert_eq!(dict.checked_entry(b"D"), None);
+        assert_eq!(dict.entries().count(), 2);
     }
 }
