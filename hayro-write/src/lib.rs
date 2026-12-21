@@ -49,6 +49,11 @@ pub fn extract(
 
     for query in queries {
         let page_index = query.page_index();
+        if let Some(node) = pages.unreadable_node()
+            && page_index >= node.pages_before
+        {
+            return Err(ExtractionError::UnreadablePageTree(node.object));
+        }
         let page = pages
             .get(page_index)
             .ok_or(ExtractionError::InvalidPageIndex(page_index))?;
@@ -109,6 +114,9 @@ pub struct ExtractionResult {
 pub enum ExtractionError {
     /// An invalid page index was given.
     InvalidPageIndex(usize),
+    /// The page tree can't be read up to the page, so the index may be another page's. The
+    /// object that can't be read or, for a direct one, the object it is in.
+    UnreadablePageTree(Option<ObjectIdentifier>),
     /// Something to be copied can't be read.
     Unreadable(Unreadable),
 }
@@ -117,6 +125,12 @@ impl fmt::Display for ExtractionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidPageIndex(index) => write!(f, "the PDF has no page {}", index + 1),
+            Self::UnreadablePageTree(Some(id)) => write!(
+                f,
+                "the page tree can't be read at object {} {}",
+                id.obj_number, id.gen_number
+            ),
+            Self::UnreadablePageTree(None) => f.write_str("the page tree can't be read"),
             Self::Unreadable(what) => what.fmt(f),
         }
     }

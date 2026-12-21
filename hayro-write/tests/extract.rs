@@ -469,3 +469,88 @@ fn a_page_with_unreadable_contents_is_refused_for_both_queries() {
     let out = extracted(&source, &[ExtractionQuery::Page(0)]);
     assert_eq!(out.pages()[0].page_stream(), Some(b"1 w 1 w ".as_slice()));
 }
+
+/// A page tree that can't be read refuses the pages from there on: they may be missing, or have
+/// another page's index. Those before it are extracted.
+#[test]
+fn a_page_after_an_unreadable_page_tree_node_is_refused() {
+    let page = "<< /Type /Page /MediaBox [0 0 9 9] /Contents 9 0 R >>";
+    // Kids of the root, the nodes from object 5, the pages before the bad node and its object.
+    for (kids, nodes, before, object) in [
+        ("[3 0 R --1 4 0 R]", vec![], 1, 2),
+        ("[3 0 R 5 0 R 4 0 R]", vec!["[1.2.3 4]"], 1, 5),
+        ("5 0 R", vec!["[3 0 R --1 4 0 R]"], 1, 5),
+        (
+            "[5 0 R 4 0 R]",
+            vec!["<< /Type /Pages /Kids [3 0 R --1] >>"],
+            1,
+            5,
+        ),
+        (
+            "[3 0 R 5 0 R 4 0 R]",
+            vec!["<< /Type /Pages /Kids --1 >>"],
+            1,
+            5,
+        ),
+        (
+            "[3 0 R 5 0 R 4 0 R]",
+            vec!["<< /Type /Pages /Kids 6 0 R >>", "[1.2.3 4]"],
+            1,
+            6,
+        ),
+        // Without the root's kids the pages are found by looking at every object.
+        ("--1", vec![], 0, 2),
+        ("5 0 R", vec!["[1.2.3 4]"], 0, 2),
+        // The same, all readable: two pages.
+        ("[3 0 R 5 0 R 4 0 R]", vec!["<< /Type /Pages >>"], 2, 0),
+        (
+            "[3 0 R null 98 0 R 5 0 R 4 0 R]",
+            vec!["<< /Type /Pages /Kids [] >>"],
+            2,
+            0,
+        ),
+    ] {
+        let root = format!("<< /Type /Pages /Count 2 /Kids {kids} >>");
+        let mut objects = vec!["<< /Type /Catalog /Pages 2 0 R >>", &root, page, page];
+        objects.extend(&nodes);
+        let source = pdf(&objects);
+        for index in 0..3 {
+            for query in [
+                ExtractionQuery::Page(index),
+                ExtractionQuery::XObject(index),
+            ] {
+                let mut next = Ref::new(1);
+                let result = extract(
+                    &source,
+                    &mut || next.bump(),
+                    ChunkSettings::default(),
+                    &[query],
+                );
+                let expected = if index < before {
+                    None
+                } else if object == 0 {
+                    Some(ExtractionError::InvalidPageIndex(index))
+                } else {
+                    Some(ExtractionError::UnreadablePageTree(Some(
+                        ObjectIdentifier::new(object, 0),
+                    )))
+                };
+                assert_eq!(result.err(), expected, "{kids} {nodes:?} {index}");
+            }
+        }
+    }
+
+    let unreadable_root = pdf(&["<< /Type /Catalog /Pages 2 0 R >>", "[1.2.3 4]", page]);
+    let mut next = Ref::new(1);
+    let error = extract(
+        &unreadable_root,
+        &mut || next.bump(),
+        ChunkSettings::default(),
+        &[ExtractionQuery::Page(0)],
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the page tree can't be read at object 2 0"
+    );
+}

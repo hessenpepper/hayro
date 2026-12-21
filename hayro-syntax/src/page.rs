@@ -6,9 +6,9 @@ use crate::object::Dict;
 use crate::object::Name;
 use crate::object::Rect;
 use crate::object::Stream;
-use crate::object::array::ArrayIter;
+use crate::object::array::CheckedArrayIter;
 use crate::object::dict::keys::*;
-use crate::object::{MaybeRef, Object};
+use crate::object::{MaybeRef, Object, ObjectIdentifier};
 use crate::reader::ReaderContext;
 use crate::sync::{FxHashSet, OnceLock};
 use crate::transform::Transform;
@@ -22,7 +22,17 @@ use core::ops::Deref;
 /// A structure holding the pages of a PDF document.
 pub struct Pages<'a> {
     pages: Vec<Page<'a>>,
+    unreadable_node: Option<UnreadableNode>,
     xref: &'a XRef,
+}
+
+/// A place in the page tree that can't be read, so pages may be missing from it on.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct UnreadableNode {
+    /// The object that can't be read or, for a direct one, the object it is in.
+    pub object: Option<ObjectIdentifier>,
+    /// How many pages come before it. Those have their right index.
+    pub pages_before: usize,
 }
 
 impl<'a> Pages<'a> {
@@ -32,11 +42,19 @@ impl<'a> Pages<'a> {
     }
 
     fn new(pages_dict: &Dict<'a>, ctx: &ReaderContext<'a>, xref: &'a XRef) -> Option<Self> {
-        let mut pages = vec![];
-        let pages_ctx = PagesContext::new();
-        resolve_pages(pages_dict, &mut pages, pages_ctx, ctx)?;
+        let (pages, unreadable_node) = resolve_pages(pages_dict, PagesContext::new(), ctx)?;
 
-        Some(Self { pages, xref })
+        Some(Self {
+            pages,
+            unreadable_node,
+            xref,
+        })
+    }
+
+    /// The first place in the page tree that can't be read. It is the root for pages that were
+    /// found without the tree because of that: they have no order and inherit nothing.
+    pub fn unreadable_node(&self) -> Option<UnreadableNode> {
+        self.unreadable_node
     }
 
     fn new_brute_force(ctx: &ReaderContext<'a>, xref: &'a XRef) -> Option<Self> {
@@ -54,7 +72,21 @@ impl<'a> Pages<'a> {
             return None;
         }
 
-        Some(Self { pages, xref })
+        let root = xref.trailer_data().pages_ref;
+        let unreadable = xref.is_unreadable(root)
+            || xref
+                .get::<Dict<'_>>(root)
+                .is_some_and(|root| check_kids(&root, xref).is_err());
+        let unreadable_node = unreadable.then_some(UnreadableNode {
+            object: Some(root),
+            pages_before: 0,
+        });
+
+        Some(Self {
+            pages,
+            unreadable_node,
+            xref,
+        })
     }
 }
 
@@ -463,10 +495,11 @@ impl PagesContext<'_> {
 
 fn resolve_pages<'a>(
     pages_dict: &Dict<'a>,
-    entries: &mut Vec<Page<'a>>,
     ctx: PagesContext<'a>,
     reader_ctx: &ReaderContext<'a>,
-) -> Option<()> {
+) -> Option<(Vec<Page<'a>>, Option<UnreadableNode>)> {
+    let mut entries = vec![];
+    let mut unreadable_node = None;
     let mut visited = FxHashSet::default();
 
     if let Some(id) = pages_dict.obj_id() {
@@ -476,7 +509,20 @@ fn resolve_pages<'a>(
     let mut stack = vec![PageTreeFrame::new(pages_dict, ctx)?];
 
     while let Some(frame) = stack.last_mut() {
+        let mut unreadable = |object, pages_before| {
+            unreadable_node.get_or_insert(UnreadableNode {
+                object,
+                pages_before,
+            });
+        };
+
         let Some(kid) = frame.kids.next() else {
+            stack.pop();
+
+            continue;
+        };
+        let Ok(kid) = kid else {
+            unreadable(frame.object, entries.len());
             stack.pop();
 
             continue;
@@ -488,9 +534,13 @@ fn resolve_pages<'a>(
                     continue;
                 }
 
-                reader_ctx
+                let dict = reader_ctx
                     .xref()
-                    .get_with::<Dict<'a>>(id.into(), reader_ctx)
+                    .get_with::<Dict<'a>>(id.into(), reader_ctx);
+                if dict.is_none() && reader_ctx.xref().is_unreadable(id.into()) {
+                    unreadable(Some(id.into()), entries.len());
+                }
+                dict
             }
             MaybeRef::NotRef(object) => object.into_dict(),
         };
@@ -503,6 +553,8 @@ fn resolve_pages<'a>(
             Some(PAGES) => {
                 if let Some(child) = PageTreeFrame::new(&dict, frame.ctx.clone()) {
                     stack.push(child);
+                } else if let Err(object) = check_kids(&dict, reader_ctx.xref()) {
+                    unreadable(object, entries.len());
                 }
             }
             // Lenient: treat a missing or unknown `Type` as a page (corpus 0083781).
@@ -514,11 +566,22 @@ fn resolve_pages<'a>(
         }
     }
 
-    Some(())
+    Some((entries, unreadable_node))
+}
+
+/// Fails if a node's `/Kids` can't be read, with the object that can't be or that it is in.
+fn check_kids(node: &Dict<'_>, xref: &XRef) -> Result<(), Option<ObjectIdentifier>> {
+    match node.checked_entry(KIDS) {
+        Some(Err(_)) => Err(node.obj_id()),
+        Some(Ok(MaybeRef::Ref(r))) if xref.is_unreadable(r.into()) => Err(Some(r.into())),
+        _ => Ok(()),
+    }
 }
 
 struct PageTreeFrame<'a> {
-    kids: ArrayIter<'a>,
+    kids: CheckedArrayIter<'a>,
+    /// The object `/Kids` is, or is part of.
+    object: Option<ObjectIdentifier>,
     ctx: PagesContext<'a>,
 }
 
@@ -532,8 +595,10 @@ impl<'a> PageTreeFrame<'a> {
         }
         ctx.ancestors.push(dict.clone());
 
+        let kids = dict.get::<Array<'a>>(KIDS)?;
         Some(Self {
-            kids: dict.get::<Array<'a>>(KIDS)?.raw_iter(),
+            kids: kids.checked_iter(),
+            object: kids.obj_id(),
             ctx,
         })
     }
