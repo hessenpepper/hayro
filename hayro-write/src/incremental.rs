@@ -15,7 +15,7 @@
 //! the same bytes.
 
 use crate::{Unreadable, checked_entries, checked_items};
-use hayro_syntax::object::{Dict, MaybeRef, Object};
+use hayro_syntax::object::{Dict, MaybeRef, Number, Object};
 use std::fmt::{self, Write as _};
 
 /// Why an incremental update cannot be made.
@@ -347,7 +347,8 @@ pub fn stream_object(data: &[u8]) -> Vec<u8> {
     v
 }
 
-/// A number as a PDF writes it: an integer when whole, else at most four decimals.
+/// A number for something new, such as a position on the page: an integer when whole, else at
+/// most four decimals. A number of the source is written exactly instead ([`write_object`]).
 pub fn number(v: f64) -> String {
     if v.fract() == 0.0 && v.abs() < 1e15 {
         format!("{}", v as i64)
@@ -355,6 +356,17 @@ pub fn number(v: f64) -> String {
         let s = format!("{v:.4}");
         let s = s.trim_end_matches('0').trim_end_matches('.');
         if s == "-0" { "0".into() } else { s.to_string() }
+    }
+}
+
+/// `n` in the shortest form that reads back as the same value.
+fn source_number(n: Number) -> String {
+    let (whole, value) = (n.as_i64(), n.as_f64());
+    if whole as f64 == value {
+        whole.to_string()
+    } else {
+        // Never with an exponent, which a PDF can't have.
+        value.to_string()
     }
 }
 
@@ -403,7 +415,7 @@ fn write_object_inner(out: &mut String, o: &Object<'_>) -> Result<(), UpdateErro
     match o {
         Object::Null(_) => *out += "null",
         Object::Boolean(b) => *out += if *b { "true" } else { "false" },
-        Object::Number(n) => *out += &number(n.as_f64()),
+        Object::Number(n) => *out += &source_number(*n),
         Object::String(s) => {
             out.push('<');
             for b in s.as_bytes() {
@@ -460,7 +472,7 @@ mod tests {
     use super::*;
     use crate::UnreadablePart;
     use hayro_syntax::Pdf;
-    use hayro_syntax::object::ObjectIdentifier;
+    use hayro_syntax::object::{FromBytes, ObjectIdentifier};
 
     /// A one-page PDF from pdf-writer (a cross-reference table).
     fn table_pdf() -> Vec<u8> {
@@ -839,6 +851,41 @@ mod tests {
 
         write_dict(&mut out, &dict, &[b"A"]).unwrap();
         assert_eq!(out, "before<< /B 2>>");
+    }
+
+    #[test]
+    fn writes_the_source_s_numbers_exactly() {
+        fn read(text: &str) -> Object<'_> {
+            Object::from_bytes(text.as_bytes()).unwrap()
+        }
+        for (source, written) in [
+            ("0.00048828125", "0.00048828125"),
+            ("-.00001", "-0.00001"),
+            ("-1234.56789", "-1234.56789"),
+            ("0.1234567890123456", "0.1234567890123456"),
+            ("0.0000000000000000000000001", "0.0000000000000000000000001"),
+            ("16777217.5", "16777217.5"),
+            ("2147483648", "2147483648"),
+            ("-4294967295", "-4294967295"),
+            ("9007199254740993", "9007199254740993"),
+            ("9223372036854775807", "9223372036854775807"),
+            ("-9223372036854775808", "-9223372036854775808"),
+            (
+                "123456789012345678901234567890",
+                "123456789012345680000000000000",
+            ),
+            ("7.0", "7"),
+            ("-0", "0"),
+        ] {
+            let mut out = String::new();
+            write_object(&mut out, &read(source)).unwrap();
+            assert_eq!(out, written);
+            let (Object::Number(before), Object::Number(after)) = (read(source), read(&out)) else {
+                panic!("{source} is a number")
+            };
+            assert_eq!(after.as_f64(), before.as_f64(), "{source}");
+            assert_eq!(after.as_i64(), before.as_i64(), "{source}");
+        }
     }
 
     #[test]
