@@ -420,3 +420,52 @@ fn a_page_that_refers_to_an_unreadable_object_is_refused_for_both_queries() {
         }
     }
 }
+
+/// Every content stream of the page must be a stream that decodes; a null one draws nothing.
+#[test]
+fn a_page_with_unreadable_contents_is_refused_for_both_queries() {
+    let good = "<< /Length 3 >>\nstream\n1 w\nendstream";
+    let bad = "<< /Length 3 /Filter /ASCIIHexDecode >>\nstream\n1 w\nendstream";
+    let image = "<< /Length 3 /Filter /DCTDecode >>\nstream\n1 w\nendstream";
+    let stream = |object| Unreadable {
+        object: Some(ObjectIdentifier::new(object, 0)),
+        part: UnreadablePart::Stream,
+    };
+    let item = |object, index| Unreadable {
+        object: Some(ObjectIdentifier::new(object, 0)),
+        part: UnreadablePart::Item(index),
+    };
+    for query in [ExtractionQuery::Page(0), ExtractionQuery::XObject(0)] {
+        for (contents, second, refused) in [
+            ("5 0 R", bad, stream(5)),
+            ("5 0 R", image, stream(5)),
+            ("[4 0 R 5 0 R]", bad, stream(5)),
+            ("[4 0 R 7]", good, item(3, 1)),
+            ("[4 0 R 5 0 R]", "<< /A 1 >>", item(3, 1)),
+            ("5 0 R", "[4 0 R 7]", item(5, 1)),
+            ("5 0 R", "<< /A 1 >>", unreadable_entry(3, "Contents")),
+        ] {
+            let source = one_page("", &format!("/Contents {contents}"), &[good, second]);
+            assert_eq!(refusal(&source, query), Err(refused), "{contents} {second}");
+        }
+        for contents in [
+            "",
+            "/Contents null",
+            "/Contents 99 0 R",
+            "/Contents [4 0 R null 99 0 R]",
+        ] {
+            assert!(
+                refusal(&one_page("", contents, &[good]), query).is_ok(),
+                "{contents}"
+            );
+        }
+    }
+    assert_eq!(
+        stream(5).to_string(),
+        "the stream in object 5 0 can't be read"
+    );
+
+    let source = one_page("", "/Contents [4 0 R null 5 0 R]", &[good, good]);
+    let out = extracted(&source, &[ExtractionQuery::Page(0)]);
+    assert_eq!(out.pages()[0].page_stream(), Some(b"1 w 1 w ".as_slice()));
+}

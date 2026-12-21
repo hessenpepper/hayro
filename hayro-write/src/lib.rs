@@ -19,10 +19,11 @@ use hayro_syntax::object::dict::keys::{
     ANNOTS, COLORSPACE, CONTENTS, CROP_BOX, EXT_G_STATE, FONT, GROUP, MEDIA_BOX, PAGE, PAGES,
     PATTERN, PROPERTIES, RESOURCES, ROTATE, SHADING, TYPE, XOBJECT,
 };
-use hayro_syntax::object::{MaybeRef, ObjRef, Object, ObjectIdentifier};
+use hayro_syntax::object::{MaybeRef, ObjRef, Object, ObjectIdentifier, Stream};
 use hayro_syntax::page::{Page, Resources, Rotation};
 use pdf_writer::{Chunk, Filter, Finish, Name, Rect, Ref};
 use rustc_hash::FxHashMap;
+use std::borrow::Cow;
 use std::fmt;
 use std::iter;
 use std::ops::Deref;
@@ -144,8 +145,11 @@ pub struct Unreadable {
 pub enum UnreadablePart {
     /// The item of an array with this index.
     Item(usize),
-    /// The value of a dictionary's entry with this key.
+    /// The value of a dictionary's entry with this key. A page's `/Contents` that is neither a
+    /// stream nor an array counts as unreadable, and so does an item of it that is not a stream.
     Entry(String),
+    /// The data of a stream: it can't be decoded.
+    Stream,
     /// All of it.
     Whole,
 }
@@ -155,6 +159,7 @@ impl fmt::Display for Unreadable {
         match &self.part {
             UnreadablePart::Item(index) => write!(f, "item {} of an array in ", index + 1)?,
             UnreadablePart::Entry(key) => write!(f, "the value of /{key} in ")?,
+            UnreadablePart::Stream => f.write_str("the stream in ")?,
             UnreadablePart::Whole => {}
         }
         match self.object {
@@ -421,16 +426,40 @@ fn write_dependencies(
     Ok(())
 }
 
-/// The page's content streams as one compressed stream. `Page::page_stream` ends at a `/Contents`
-/// item that can't be read, so the array is checked first.
+/// The page's content streams as one compressed stream. `Page::page_stream` leaves out what is
+/// not a stream or doesn't decode, so this reads them itself.
 fn encoded_content(page: &Page<'_>, pdf: &Pdf) -> Result<Vec<u8>, Unreadable> {
-    resolved_entry(page.raw(), CONTENTS, pdf)?;
-    if let Some(array) = page.raw().get::<object::Array<'_>>(CONTENTS) {
-        for item in checked_items(&array) {
-            item?;
+    let content = match resolved_entry(page.raw(), CONTENTS, pdf)? {
+        None => Vec::new(),
+        Some(Object::Array(array)) => {
+            let mut content = Vec::new();
+            for (index, item) in checked_items(&array).enumerate() {
+                let Some(object) = resolve(item?, pdf)? else {
+                    continue;
+                };
+                let Object::Stream(stream) = object else {
+                    return Err(Unreadable {
+                        object: array.obj_id(),
+                        part: UnreadablePart::Item(index),
+                    });
+                };
+                content.extend_from_slice(&decoded_content(&stream)?);
+                // Streams must have at least one whitespace in-between.
+                content.push(b' ');
+            }
+            content
         }
-    }
-    Ok(deflate_encode(page.page_stream().unwrap_or(b"")))
+        Some(Object::Stream(stream)) => decoded_content(&stream)?.into_owned(),
+        Some(_) => return Err(unreadable_entry(page.raw(), CONTENTS)),
+    };
+    Ok(deflate_encode(&content))
+}
+
+fn decoded_content<'a>(stream: &Stream<'a>) -> Result<Cow<'a, [u8]>, Unreadable> {
+    stream.decoded_data().map_err(|_| Unreadable {
+        object: Some(stream.obj_id()),
+        part: UnreadablePart::Stream,
+    })
 }
 
 fn deflate_encode(data: &[u8]) -> Vec<u8> {
