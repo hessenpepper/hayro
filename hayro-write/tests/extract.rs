@@ -2,8 +2,8 @@
 
 use hayro_syntax::Pdf;
 use hayro_syntax::object::dict::keys::{ANNOTS, DEST, P, PARENT, POPUP, SUBTYPE, TYPE};
-use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Null, ObjRef, Object};
-use hayro_write::{ChunkSettings, ExtractionQuery, extract};
+use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Null, ObjRef, Object, ObjectIdentifier};
+use hayro_write::{ChunkSettings, ExtractionError, ExtractionQuery, UnreadableItem, extract};
 use pdf_writer::Ref;
 
 /// A PDF of `objects`, numbered from 1 (the catalog), with a correct cross-reference table.
@@ -173,4 +173,91 @@ fn an_xobject_has_no_annotations() {
     let written = String::from_utf8_lossy(result.chunk.as_bytes());
     assert!(written.contains("/Form"));
     assert!(!written.contains("/Annot"));
+}
+
+/// What extracting the first page as `query` says of the array it can't copy, or the chunk.
+fn refusal(source: &Pdf, query: ExtractionQuery) -> Result<String, UnreadableItem> {
+    let mut next = Ref::new(1);
+    match extract(
+        source,
+        &mut || next.bump(),
+        ChunkSettings::default(),
+        &[query],
+    ) {
+        Ok(result) => Ok(String::from_utf8_lossy(result.chunk.as_bytes()).into_owned()),
+        Err(ExtractionError::UnreadableItem(item)) => Err(item),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// An array with an item that can't be read fails the extraction, wherever the array is: the
+/// caller gets the object's number and no chunk.
+#[test]
+fn an_array_with_an_unreadable_item_is_refused() {
+    let page = ExtractionQuery::Page(0);
+    let bad = |object, index| {
+        Err(UnreadableItem {
+            object: Some(ObjectIdentifier::new(object, 0)),
+            index,
+        })
+    };
+
+    // In the page itself, in an object it refers to, and nested in that object.
+    let square = "<< /Type /Annot /Subtype /Square /Rect [10 10 50 50] >>";
+    let direct = two_pages("[5 0 R --1 5 0 R]", &[square]);
+    assert_eq!(refusal(&direct, page), bad(3, 1));
+    let indirect = two_pages("5 0 R", &["[6 0 R --1 6 0 R]", square]);
+    assert_eq!(refusal(&indirect, page), bad(5, 1));
+    let nested = two_pages(
+        "[5 0 R]",
+        &["<< /Type /Annot /Subtype /Ink /BS << /D [[1 2] [3 --1 4]] >> >>"],
+    );
+    assert_eq!(refusal(&nested, page), bad(5, 1));
+
+    // A stream's dictionary, and the filters left once the crypt filter is taken off.
+    let stream = |entries: &str| {
+        two_pages(
+            "[5 0 R]",
+            &[&format!("<< /Length 1 {entries} >>\nstream\nx\nendstream")],
+        )
+    };
+    assert_eq!(refusal(&stream("/M [1 --1 2]"), page), bad(5, 1));
+    assert_eq!(
+        refusal(
+            &stream("/Filter [/Crypt /ASCIIHexDecode] /DecodeParms [null --1 null]"),
+            page
+        ),
+        bad(5, 1)
+    );
+
+    let copied = refusal(&two_pages("[5 0 R -1 5 0 R]", &[square]), page).unwrap();
+    assert!(copied.contains("/Rect [10 10 50 50]"), "{copied}");
+
+    assert_eq!(
+        bad(3, 1).map_err(|e: UnreadableItem| ExtractionError::from(e).to_string()),
+        Err::<String, _>("item 2 of an array in object 3 0 can't be read".to_string())
+    );
+}
+
+/// The page's contents, resources and `/Group` are copied by the same rule for both queries.
+#[test]
+fn an_unreadable_item_in_the_page_is_refused_for_both_queries() {
+    for entry in [
+        "/Contents [4 0 R --1 4 0 R]",
+        "/Resources << /ColorSpace << /C [/Indexed --1 1 <00>] >> >>",
+        "/Group << /S /Transparency /CS [/Indexed --1 1 <00>] >>",
+    ] {
+        let first = format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] {entry} >>");
+        let source = pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            &first,
+            "<< /Length 3 >>\nstream\n1 w\nendstream",
+        ]);
+        for query in [ExtractionQuery::Page(0), ExtractionQuery::XObject(0)] {
+            let item = refusal(&source, query).unwrap_err();
+            assert_eq!(item.object, Some(ObjectIdentifier::new(3, 0)), "{entry}");
+            assert_eq!(item.index, 1, "{entry}");
+        }
+    }
 }

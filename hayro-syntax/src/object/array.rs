@@ -2,7 +2,7 @@
 
 use crate::object::macros::object;
 use crate::object::r#ref::MaybeRef;
-use crate::object::{FromBytes, Object, ObjectLike};
+use crate::object::{FromBytes, Object, ObjectIdentifier, ObjectLike};
 use crate::reader::Reader;
 use crate::reader::{Readable, ReaderContext, ReaderExt, Skippable};
 use alloc::vec::Vec;
@@ -62,6 +62,11 @@ impl<'a> Array<'a> {
     /// Return a flex iterator over the items in the array.
     pub fn flex_iter(&self) -> FlexArrayIter<'a> {
         FlexArrayIter::new(self.data, &self.ctx)
+    }
+
+    /// Return the object identifier of the indirect object the array is, or is part of.
+    pub fn obj_id(&self) -> Option<ObjectIdentifier> {
+        self.ctx.obj_number()
     }
 
     /// Return the raw data of the array.

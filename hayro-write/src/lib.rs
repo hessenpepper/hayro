@@ -15,15 +15,15 @@ use crate::primitive::{WriteDirect, write_indirect};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use hayro_syntax::object;
-use hayro_syntax::object::ObjRef;
-use hayro_syntax::object::Object;
 use hayro_syntax::object::dict::keys::{
-    ANNOTS, COLORSPACE, EXT_G_STATE, FONT, GROUP, PAGE, PAGES, PATTERN, PROPERTIES, SHADING, TYPE,
-    XOBJECT,
+    ANNOTS, COLORSPACE, CONTENTS, EXT_G_STATE, FONT, GROUP, PAGE, PAGES, PATTERN, PROPERTIES,
+    SHADING, TYPE, XOBJECT,
 };
+use hayro_syntax::object::{MaybeRef, ObjRef, Object, ObjectIdentifier};
 use hayro_syntax::page::{Page, Resources, Rotation};
 use pdf_writer::{Chunk, Filter, Finish, Name, Rect, Ref};
 use rustc_hash::FxHashMap;
+use std::fmt;
 use std::ops::Deref;
 
 pub use hayro_syntax;
@@ -31,7 +31,8 @@ use hayro_syntax::Pdf;
 pub use pdf_writer;
 pub use pdf_writer::Settings as ChunkSettings;
 
-/// Apply the extraction queries to the given PDF and return the results.
+/// Apply the extraction queries to the given PDF and return the results. An array with an item
+/// that can't be read, in anything the queries copy, fails the whole extraction.
 pub fn extract(
     pdf: &Pdf,
     new_ref: &mut dyn FnMut() -> Ref,
@@ -51,16 +52,16 @@ pub fn extract(
         let root_ref = ctx.new_ref();
 
         match query {
-            ExtractionQuery::XObject(_) => write_xobject(page, root_ref, &mut chunk, &mut ctx),
+            ExtractionQuery::XObject(_) => write_xobject(page, root_ref, &mut chunk, &mut ctx)?,
             ExtractionQuery::Page(_) => {
-                write_page(page, root_ref, page_index, &mut chunk, &mut ctx);
+                write_page(page, root_ref, page_index, &mut chunk, &mut ctx)?;
             }
         }
 
         ctx.root_refs.push(root_ref);
     }
 
-    write_dependencies(&mut chunk, &mut ctx);
+    write_dependencies(&mut chunk, &mut ctx)?;
 
     Ok(ExtractionResult {
         chunk,
@@ -102,6 +103,59 @@ pub struct ExtractionResult {
 pub enum ExtractionError {
     /// An invalid page index was given.
     InvalidPageIndex(usize),
+    /// An array to be copied has an item that can't be read.
+    UnreadableItem(UnreadableItem),
+}
+
+impl fmt::Display for ExtractionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPageIndex(index) => write!(f, "the PDF has no page {}", index + 1),
+            Self::UnreadableItem(item) => item.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ExtractionError {}
+
+impl From<UnreadableItem> for ExtractionError {
+    fn from(item: UnreadableItem) -> Self {
+        Self::UnreadableItem(item)
+    }
+}
+
+/// An array item that can't be read, such as `--1`. The array is refused, since a copy could
+/// only leave the item out or end before it, which changes what the array means.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct UnreadableItem {
+    /// The indirect object the array is, or is part of, if it has one.
+    pub object: Option<ObjectIdentifier>,
+    /// The item's index in the array.
+    pub index: usize,
+}
+
+impl fmt::Display for UnreadableItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "item {} of an array", self.index + 1)?;
+        if let Some(object) = self.object {
+            write!(f, " in object {} {}", object.obj_number, object.gen_number)?;
+        }
+        f.write_str(" can't be read")
+    }
+}
+
+impl std::error::Error for UnreadableItem {}
+
+/// The items of `array`, for copying it. `raw_iter` would end at an item that can't be read, as
+/// if the array did.
+fn checked_items<'a>(
+    array: &object::Array<'a>,
+) -> impl Iterator<Item = Result<MaybeRef<Object<'a>>, UnreadableItem>> {
+    let object = array.obj_id();
+    array
+        .checked_iter()
+        .enumerate()
+        .map(move |(index, item)| item.map_err(|_| UnreadableItem { object, index }))
 }
 
 struct ExtractionContext<'a> {
@@ -162,8 +216,8 @@ fn write_xobject(
     xobj_ref: Ref,
     chunk: &mut Chunk,
     ctx: &mut ExtractionContext<'_>,
-) {
-    let encoded_stream = deflate_encode(page.page_stream().unwrap_or(b""));
+) -> Result<(), UnreadableItem> {
+    let encoded_stream = encoded_content(page)?;
     let mut x_object = chunk.form_xobject(xobj_ref, &encoded_stream);
     x_object.filter(Filter::FlateDecode);
     x_object.bbox(convert_rect(&page.crop_box()));
@@ -173,15 +227,16 @@ fn write_xobject(
             .map(|coeff| coeff as f32),
     );
 
-    serialize_resources(page.resources(), ctx, x_object.resources());
+    serialize_resources(page.resources(), ctx, x_object.resources())?;
 
     let raw_dict = page.raw();
 
     if let Some(group) = raw_dict.get_raw::<Object<'_>>(GROUP) {
-        group.write_direct(x_object.insert(Name(GROUP)), ctx);
+        group.write_direct(x_object.insert(Name(GROUP)), ctx)?;
     }
 
     x_object.finish();
+    Ok(())
 }
 
 fn write_page(
@@ -190,7 +245,7 @@ fn write_page(
     page_idx: usize,
     chunk: &mut Chunk,
     ctx: &mut ExtractionContext<'_>,
-) {
+) -> Result<(), UnreadableItem> {
     // Only content streams are shared: Acrobat rejects duplicate page references in the page tree.
     let stream_ref = if let Some(cached) = ctx.cached_content_streams.get(&page_idx) {
         *cached
@@ -198,10 +253,7 @@ fn write_page(
         let stream_ref = ctx.new_ref();
 
         chunk
-            .stream(
-                stream_ref,
-                &deflate_encode(page.page_stream().unwrap_or(b"")),
-            )
+            .stream(stream_ref, &encoded_content(page)?)
             .filter(Filter::FlateDecode);
         ctx.cached_content_streams.insert(page_idx, stream_ref);
 
@@ -225,26 +277,42 @@ fn write_page(
     let raw_dict = page.raw();
 
     if let Some(group) = raw_dict.get_raw::<Object<'_>>(GROUP) {
-        group.write_direct(pdf_page.insert(Name(GROUP)), ctx);
+        group.write_direct(pdf_page.insert(Name(GROUP)), ctx)?;
     }
 
     if let Some(annots) = raw_dict.get_raw::<Object<'_>>(ANNOTS) {
-        annots.write_direct(pdf_page.insert(Name(ANNOTS)), ctx);
+        annots.write_direct(pdf_page.insert(Name(ANNOTS)), ctx)?;
     }
 
-    serialize_resources(page.resources(), ctx, pdf_page.resources());
+    serialize_resources(page.resources(), ctx, pdf_page.resources())?;
 
     pdf_page.finish();
+    Ok(())
 }
 
-fn write_dependencies(chunk: &mut Chunk, ctx: &mut ExtractionContext<'_>) {
+fn write_dependencies(
+    chunk: &mut Chunk,
+    ctx: &mut ExtractionContext<'_>,
+) -> Result<(), UnreadableItem> {
     while let Some(ref_) = ctx.to_visit_refs.pop() {
         if let Some(object) = ctx.pdf.xref().get::<Object<'_>>(ref_.into())
             && let Some(new_ref) = ctx.map_ref(ref_)
         {
-            write_indirect(&object, chunk, new_ref, ctx);
+            write_indirect(&object, chunk, new_ref, ctx)?;
         }
     }
+    Ok(())
+}
+
+/// The page's content streams as one compressed stream. `Page::page_stream` ends at a `/Contents`
+/// item that can't be read, so the array is checked first.
+fn encoded_content(page: &Page<'_>) -> Result<Vec<u8>, UnreadableItem> {
+    if let Some(array) = page.raw().get::<object::Array<'_>>(CONTENTS) {
+        for item in checked_items(&array) {
+            item?;
+        }
+    }
+    Ok(deflate_encode(page.page_stream().unwrap_or(b"")))
 }
 
 fn deflate_encode(data: &[u8]) -> Vec<u8> {
@@ -260,7 +328,7 @@ fn serialize_resources(
     resources: &Resources<'_>,
     ctx: &mut ExtractionContext<'_>,
     mut output: pdf_writer::writers::Resources<'_>,
-) {
+) -> Result<(), UnreadableItem> {
     for (dict, key) in [
         (&resources.ext_g_states, EXT_G_STATE),
         (&resources.shadings, SHADING),
@@ -274,10 +342,11 @@ fn serialize_resources(
             let mut output = output.insert(Name(key)).dict();
 
             for (name, obj) in dict.entries() {
-                obj.write_direct(output.insert(Name(name.deref())), ctx);
+                obj.write_direct(output.insert(Name(name.deref())), ctx)?;
             }
         }
     }
+    Ok(())
 }
 
 fn convert_rect(hy_rect: &object::Rect) -> Rect {

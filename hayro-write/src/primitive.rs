@@ -1,4 +1,4 @@
-use crate::ExtractionContext;
+use crate::{ExtractionContext, UnreadableItem, checked_items};
 use hayro_syntax::Filter;
 use hayro_syntax::object;
 use hayro_syntax::object::dict::keys::{
@@ -12,21 +12,36 @@ use std::ops::Deref;
 use std::ops::DerefMut;
 
 pub(crate) trait WriteDirect {
-    fn write_direct(&self, obj: Obj<'_>, _: &mut ExtractionContext<'_>);
+    /// Writes `self` to `obj`, or stops at an array item that can't be read. What was written
+    /// by then is incomplete and must not be used.
+    fn write_direct(
+        &self,
+        obj: Obj<'_>,
+        _: &mut ExtractionContext<'_>,
+    ) -> Result<(), UnreadableItem>;
 }
 
 impl WriteDirect for object::ObjRef {
-    fn write_direct(&self, obj: Obj<'_>, ctx: &mut ExtractionContext<'_>) {
+    fn write_direct(
+        &self,
+        obj: Obj<'_>,
+        ctx: &mut ExtractionContext<'_>,
+    ) -> Result<(), UnreadableItem> {
         // A ref to a missing object would dangle in the output chunk, so write null instead.
         match ctx.map_ref(*self) {
             Some(mapped_ref) => obj.primitive(mapped_ref),
             None => obj.primitive(pdf_writer::Null),
         }
+        Ok(())
     }
 }
 
 impl WriteDirect for Number {
-    fn write_direct(&self, obj: Obj<'_>, _: &mut ExtractionContext<'_>) {
+    fn write_direct(
+        &self,
+        obj: Obj<'_>,
+        _: &mut ExtractionContext<'_>,
+    ) -> Result<(), UnreadableItem> {
         let float_num = self.as_f64();
 
         if float_num.fract() == 0.0 {
@@ -34,45 +49,74 @@ impl WriteDirect for Number {
         } else {
             obj.primitive(float_num as f32);
         }
+        Ok(())
     }
 }
 
 impl WriteDirect for bool {
-    fn write_direct(&self, obj: Obj<'_>, _: &mut ExtractionContext<'_>) {
+    fn write_direct(
+        &self,
+        obj: Obj<'_>,
+        _: &mut ExtractionContext<'_>,
+    ) -> Result<(), UnreadableItem> {
         obj.primitive(self);
+        Ok(())
     }
 }
 
 impl WriteDirect for Null {
-    fn write_direct(&self, obj: Obj<'_>, _: &mut ExtractionContext<'_>) {
+    fn write_direct(
+        &self,
+        obj: Obj<'_>,
+        _: &mut ExtractionContext<'_>,
+    ) -> Result<(), UnreadableItem> {
         obj.primitive(pdf_writer::Null);
+        Ok(())
     }
 }
 
 impl WriteDirect for object::String<'_> {
-    fn write_direct(&self, obj: Obj<'_>, _: &mut ExtractionContext<'_>) {
+    fn write_direct(
+        &self,
+        obj: Obj<'_>,
+        _: &mut ExtractionContext<'_>,
+    ) -> Result<(), UnreadableItem> {
         obj.primitive(pdf_writer::Str(self.as_ref()));
+        Ok(())
     }
 }
 
 impl WriteDirect for object::Name<'_> {
-    fn write_direct(&self, obj: Obj<'_>, _: &mut ExtractionContext<'_>) {
+    fn write_direct(
+        &self,
+        obj: Obj<'_>,
+        _: &mut ExtractionContext<'_>,
+    ) -> Result<(), UnreadableItem> {
         obj.primitive(pdf_writer::Name(self.deref()));
+        Ok(())
     }
 }
 
 impl WriteDirect for object::Array<'_> {
-    fn write_direct(&self, obj: Obj<'_>, ctx: &mut ExtractionContext<'_>) {
+    fn write_direct(
+        &self,
+        obj: Obj<'_>,
+        ctx: &mut ExtractionContext<'_>,
+    ) -> Result<(), UnreadableItem> {
         let mut arr = obj.array();
-        for item in self.raw_iter() {
-            let obj = arr.push();
-            item.write_direct(obj, ctx);
+        for item in checked_items(self) {
+            item?.write_direct(arr.push(), ctx)?;
         }
+        Ok(())
     }
 }
 
 impl<T: WriteDirect> WriteDirect for MaybeRef<T> {
-    fn write_direct(&self, obj: Obj<'_>, ctx: &mut ExtractionContext<'_>) {
+    fn write_direct(
+        &self,
+        obj: Obj<'_>,
+        ctx: &mut ExtractionContext<'_>,
+    ) -> Result<(), UnreadableItem> {
         match self {
             Self::Ref(r) => r.write_direct(obj, ctx),
             Self::NotRef(o) => o.write_direct(obj, ctx),
@@ -81,15 +125,23 @@ impl<T: WriteDirect> WriteDirect for MaybeRef<T> {
 }
 
 impl WriteDirect for object::Dict<'_> {
-    fn write_direct(&self, obj: Obj<'_>, ctx: &mut ExtractionContext<'_>) {
+    fn write_direct(
+        &self,
+        obj: Obj<'_>,
+        ctx: &mut ExtractionContext<'_>,
+    ) -> Result<(), UnreadableItem> {
         let mut dict = obj.dict();
 
-        write_dict(self, &mut dict, ctx, &[]);
+        write_dict(self, &mut dict, ctx, &[])
     }
 }
 
 impl WriteDirect for Object<'_> {
-    fn write_direct(&self, obj: Obj<'_>, ctx: &mut ExtractionContext<'_>) {
+    fn write_direct(
+        &self,
+        obj: Obj<'_>,
+        ctx: &mut ExtractionContext<'_>,
+    ) -> Result<(), UnreadableItem> {
         match self {
             Object::Null(n) => n.write_direct(obj, ctx),
             Object::Boolean(b) => b.write_direct(obj, ctx),
@@ -108,21 +160,25 @@ pub(crate) fn write_indirect(
     chunk: &mut Chunk,
     id: Ref,
     ctx: &mut ExtractionContext<'_>,
-) {
+) -> Result<(), UnreadableItem> {
     match object {
         Object::Stream(stream) => write_stream(stream, chunk, id, ctx),
         other => other.write_direct(chunk.indirect(id), ctx),
     }
 }
 
-fn write_stream(stream: &Stream<'_>, chunk: &mut Chunk, id: Ref, ctx: &mut ExtractionContext<'_>) {
+fn write_stream(
+    stream: &Stream<'_>,
+    chunk: &mut Chunk,
+    id: Ref,
+    ctx: &mut ExtractionContext<'_>,
+) -> Result<(), UnreadableItem> {
     let data = stream.raw_data();
     let mut obj = chunk.stream(id, &data);
     let dict = stream.dict();
 
     if stream.filters().first() != Some(&Filter::Crypt) {
-        write_dict(dict, obj.deref_mut(), ctx, &[LENGTH]);
-        return;
+        return write_dict(dict, obj.deref_mut(), ctx, &[LENGTH]);
     }
 
     write_dict(
@@ -130,22 +186,24 @@ fn write_stream(stream: &Stream<'_>, chunk: &mut Chunk, id: Ref, ctx: &mut Extra
         obj.deref_mut(),
         ctx,
         &[LENGTH, FILTER, DECODE_PARMS, DP],
-    );
+    )?;
 
     for (key, sources) in [(FILTER, &[FILTER][..]), (DECODE_PARMS, &[DECODE_PARMS, DP])] {
         let rest: Vec<_> = sources
             .iter()
             .find_map(|source| dict.get::<array::Array<'_>>(source))
-            .map(|array| array.raw_iter().skip(1).collect())
+            .map(|array| checked_items(&array).skip(1).collect::<Result<_, _>>())
+            .transpose()?
             .unwrap_or_default();
 
         if !rest.is_empty() {
             let mut array = obj.insert(pdf_writer::Name(key)).array();
             for item in rest {
-                item.write_direct(array.push(), ctx);
+                item.write_direct(array.push(), ctx)?;
             }
         }
     }
+    Ok(())
 }
 
 const IGNORE_KEYS: &[&[u8]] = &[
@@ -166,14 +224,15 @@ fn write_dict(
     pdf_dict: &mut Dict<'_>,
     ctx: &mut ExtractionContext<'_>,
     skip: &[&[u8]],
-) {
+) -> Result<(), UnreadableItem> {
     for (name, val) in hayro_dict.entries() {
         if skip.contains(&name.deref()) {
             continue;
         }
 
         if !IGNORE_KEYS.contains(&name.deref()) {
-            val.write_direct(pdf_dict.insert(pdf_writer::Name(name.deref())), ctx);
+            val.write_direct(pdf_dict.insert(pdf_writer::Name(name.deref())), ctx)?;
         }
     }
+    Ok(())
 }

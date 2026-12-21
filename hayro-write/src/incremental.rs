@@ -14,6 +14,7 @@
 //! some entries changed. The output is deterministic: the same source and the same objects give
 //! the same bytes.
 
+use crate::{UnreadableItem, checked_items};
 use hayro_syntax::object::{Dict, MaybeRef, Object};
 use std::fmt::{self, Write as _};
 
@@ -26,6 +27,14 @@ pub enum UpdateError {
     Encrypted,
     /// An object to be written out contains a stream where only a direct object can be.
     StreamInDirectObject,
+    /// An array to be written out has an item that can't be read.
+    UnreadableItem(UnreadableItem),
+}
+
+impl From<UnreadableItem> for UpdateError {
+    fn from(item: UnreadableItem) -> Self {
+        Self::UnreadableItem(item)
+    }
 }
 
 impl fmt::Display for UpdateError {
@@ -36,6 +45,7 @@ impl fmt::Display for UpdateError {
             Self::StreamInDirectObject => {
                 f.write_str("the PDF has a stream where a direct object is")
             }
+            Self::UnreadableItem(item) => item.fmt(f),
         }
     }
 }
@@ -372,9 +382,23 @@ pub fn write_maybe(out: &mut String, v: &MaybeRef<Object<'_>>) -> Result<(), Upd
     }
 }
 
-/// `o` as it reads, its references unchanged (strings as hex). A stream is refused: it can only
-/// be an object of its own.
+/// Runs `write`, and takes back what it added to `out` if it fails.
+fn all_or_nothing(
+    out: &mut String,
+    write: impl FnOnce(&mut String) -> Result<(), UpdateError>,
+) -> Result<(), UpdateError> {
+    let len = out.len();
+    write(out).inspect_err(|_| out.truncate(len))
+}
+
+/// `o` as it reads, its references unchanged (strings as hex). A stream is refused, since it can
+/// only be an object of its own, and so is an array with an item that can't be read. This and
+/// the functions below leave `out` as it was when they fail.
 pub fn write_object(out: &mut String, o: &Object<'_>) -> Result<(), UpdateError> {
+    all_or_nothing(out, |out| write_object_inner(out, o))
+}
+
+fn write_object_inner(out: &mut String, o: &Object<'_>) -> Result<(), UpdateError> {
     match o {
         Object::Null(_) => *out += "null",
         Object::Boolean(b) => *out += if *b { "true" } else { "false" },
@@ -389,11 +413,11 @@ pub fn write_object(out: &mut String, o: &Object<'_>) -> Result<(), UpdateError>
         Object::Name(n) => *out += &name(n.as_ref()),
         Object::Array(a) => {
             out.push('[');
-            for (i, item) in a.raw_iter().enumerate() {
+            for (i, item) in checked_items(a).enumerate() {
                 if i > 0 {
                     out.push(' ');
                 }
-                write_maybe(out, &item)?;
+                write_maybe(out, &item?)?;
             }
             out.push(']');
         }
@@ -405,25 +429,29 @@ pub fn write_object(out: &mut String, o: &Object<'_>) -> Result<(), UpdateError>
 
 /// `d` as `<< ... >>`, the entries named in `skip` left out.
 pub fn write_dict(out: &mut String, d: &Dict<'_>, skip: &[&[u8]]) -> Result<(), UpdateError> {
-    *out += "<<";
-    write_entries(out, d, skip)?;
-    *out += ">>";
-    Ok(())
+    all_or_nothing(out, |out| {
+        *out += "<<";
+        write_entries(out, d, skip)?;
+        *out += ">>";
+        Ok(())
+    })
 }
 
 /// `d`'s entries, each after a space, those named in `skip` left out (for a dictionary whose
 /// other entries the caller adds).
 pub fn write_entries(out: &mut String, d: &Dict<'_>, skip: &[&[u8]]) -> Result<(), UpdateError> {
-    for (k, v) in d.entries() {
-        if skip.contains(&k.as_ref()) {
-            continue;
+    all_or_nothing(out, |out| {
+        for (k, v) in d.entries() {
+            if skip.contains(&k.as_ref()) {
+                continue;
+            }
+            out.push(' ');
+            *out += &name(k.as_ref());
+            out.push(' ');
+            write_maybe(out, &v)?;
         }
-        out.push(' ');
-        *out += &name(k.as_ref());
-        out.push(' ');
-        write_maybe(out, &v)?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -729,6 +757,49 @@ mod tests {
             up.finish()
         };
         assert_eq!(make(), make());
+    }
+
+    /// An array with an item that can't be read is refused wherever it is, by its object's
+    /// number, and `out` stays as it was.
+    #[test]
+    fn refuses_an_array_with_an_unreadable_item() {
+        let mut src = table_pdf();
+        let mut up = IncrementalUpdate::new(&src).unwrap();
+        for body in [
+            "[1 --1 2]",
+            "<< /A 1 /B << /C [3 [1 --1 2] 4] >> >>",
+            "[1 -1 2]",
+        ] {
+            let id = up.alloc();
+            up.write(id, 0, body.as_bytes().to_vec());
+        }
+        src = up.finish();
+        let pdf = Pdf::new(src).unwrap();
+        let object = |n| -> Object<'_> { pdf.xref().get(ObjectIdentifier::new(n, 0)).unwrap() };
+        let refused = |n| {
+            Err(UpdateError::UnreadableItem(UnreadableItem {
+                object: Some(ObjectIdentifier::new(n, 0)),
+                index: 1,
+            }))
+        };
+
+        let mut out = String::from("before");
+        assert_eq!(write_object(&mut out, &object(5)), refused(5));
+        assert_eq!(write_object(&mut out, &object(6)), refused(6));
+        let Object::Dict(dict) = object(6) else {
+            panic!("object 6 is a dictionary")
+        };
+        assert_eq!(write_dict(&mut out, &dict, &[]), refused(6));
+        assert_eq!(write_entries(&mut out, &dict, &[]), refused(6));
+        assert_eq!(out, "before");
+        assert_eq!(
+            write_object(&mut out, &object(5)).unwrap_err().to_string(),
+            "item 2 of an array in object 5 0 can't be read"
+        );
+
+        write_entries(&mut out, &dict, &[b"B"]).unwrap();
+        write_object(&mut out, &object(7)).unwrap();
+        assert_eq!(out, "before /A 1[1 -1 2]");
     }
 
     #[test]
