@@ -5,9 +5,18 @@
 //! page as many tiles, that dominates: Signal Path measured it at 12× `MuPDF` per 512 px tile.
 //! [`DisplayList::record`] interprets the page once into drawing calls the list owns, each
 //! with its bounding box, and [`DisplayList::replay`] draws only the calls that touch the
-//! requested region, through the same renderer. It is byte-identical to rendering the region
-//! directly ([`render_region`]); the `display_list::` tests of `hayro-tests` compare the two
-//! pixel for pixel.
+//! requested region, through the same renderer. The `display_list::` tests of `hayro-tests`
+//! compare it with rendering the region directly ([`render_region`]) byte for byte. Three
+//! things can still differ, and no test holds them:
+//!
+//! - A page box that ends inside a pixel, on a page that clips to that box: a direct render
+//!   applies the page's own clip there as well as the crop box, and a list, recorded with the
+//!   page's extent as its bounds, doesn't hold a clip that covers them. The last column or row
+//!   is a little lighter in the direct render.
+//! - A JPEG 2000 image drawn smaller than it is: a direct render may decode it at a lower
+//!   resolution, and a list holds every image at full resolution.
+//! - Rounding, when the recording's transform and the replay's don't multiply to exactly the
+//!   direct render's.
 //!
 //! Both draw with the same settings (`region_settings`): glyphs are filled from their
 //! unhinted outlines, without the renderer's glyph raster cache. Hinting depends on the device
@@ -591,9 +600,46 @@ impl<'a> Device<'a> for Recorder {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn a_display_list_can_be_shared_between_threads() {
         fn send_sync<T: Send + Sync>() {}
-        send_sync::<super::DisplayList>();
+        send_sync::<DisplayList>();
+    }
+
+    /// No render can show this while the renderer uses neither `isolated` nor `knockout`.
+    #[test]
+    fn a_recorded_group_replays_with_all_its_properties() {
+        for (isolated, knockout) in [(false, false), (true, false), (false, true), (true, true)] {
+            let group = TransparencyGroup {
+                opacity: 0.25,
+                soft_mask: None,
+                blend_mode: BlendMode::Multiply,
+                isolated,
+                knockout,
+            };
+            let mut recorder = Recorder {
+                list: DisplayList {
+                    items: vec![],
+                    boxes: vec![],
+                    crop: BezPath::new(),
+                    to_space: Affine::IDENTITY,
+                    fallback: None,
+                    images: 0,
+                },
+                outlines: FxHashMap::default(),
+            };
+            recorder.push_transparency_group(group.clone());
+            let [Item::PushGroup(recorded)] = recorder.list.items[..] else {
+                panic!("one group is recorded");
+            };
+            let replayed = TransparencyGroup::from(recorded);
+            assert_eq!(replayed.opacity, group.opacity);
+            assert_eq!(replayed.blend_mode, group.blend_mode);
+            assert_eq!(replayed.isolated, group.isolated);
+            assert_eq!(replayed.knockout, group.knockout);
+            assert!(replayed.soft_mask.is_none());
+        }
     }
 }
