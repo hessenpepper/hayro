@@ -897,6 +897,67 @@ fn content_that_ends_before_its_end_mark_is_copied_unchanged_or_refused() {
     }
 }
 
+/// A resource category that is there but can't be read as a dictionary would be left out, with
+/// what the page draws by it.
+#[test]
+fn a_page_with_an_unreadable_resource_category_is_refused_for_both_queries() {
+    let content = "<< /Length 8 >>\nstream\n/Logo Do\nendstream";
+    let resources = "<< /XObject --1 >>";
+    let queries = [ExtractionQuery::Page(0), ExtractionQuery::XObject(0)];
+    for query in queries {
+        for category in [
+            "ExtGState",
+            "Shading",
+            "Pattern",
+            "XObject",
+            "ColorSpace",
+            "Font",
+            "Properties",
+        ] {
+            for value in ["--1", "7", "[/Logo 4 0 R]"] {
+                let entries = format!("/Contents 4 0 R /Resources << /{category} {value} >>");
+                assert_eq!(
+                    refusal(&one_page("", &entries, &[content]), query),
+                    Err(unreadable_entry(3, category)),
+                    "{value}"
+                );
+            }
+        }
+        let inherited = one_page("/Resources << /XObject 7 >>", "/Contents 4 0 R", &[content]);
+        assert_eq!(
+            refusal(&inherited, query),
+            Err(unreadable_entry(2, "XObject"))
+        );
+        let referred = one_page(
+            "",
+            "/Contents 4 0 R /Resources 5 0 R",
+            &[content, resources],
+        );
+        assert_eq!(
+            refusal(&referred, query),
+            Err(unreadable_entry(5, "XObject"))
+        );
+        let not_a_dictionary = one_page("", "/Contents 4 0 R /Resources 7", &[content]);
+        assert_eq!(
+            refusal(&not_a_dictionary, query),
+            Err(unreadable_entry(3, "Resources"))
+        );
+
+        // Null is as good as absent, and a category that isn't copied can't be missed.
+        for readable in [
+            "<< /XObject null >>",
+            "<< /Font << >> /ProcSet --1 >>",
+            "null",
+        ] {
+            let entries = format!("/Contents 4 0 R /Resources {readable}");
+            assert!(
+                refusal(&one_page("", &entries, &[content]), query).is_ok(),
+                "{readable}"
+            );
+        }
+    }
+}
+
 /// A stream that can't be decrypted is refused, not copied as an empty one. One that is empty in
 /// the source is copied as that.
 #[test]
