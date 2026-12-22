@@ -831,6 +831,7 @@ fn content_with_decode_parameters_that_cannot_be_read_is_refused() {
         one("/Predictor 12 /Columns 4 /Colors (1)"),
         one("/Predictor 12 /Columns 4 /BitsPerComponent --1"),
         one("/Predictor 12 /Columns 4 /EarlyChange --1"),
+        one("/Predictor 12 /Columns 4 /EarlyChange /No"),
         one("/Predictor 12 /Columns 4 /Unknown --1"),
         all("[null 12]"),
         // Not one for each filter.
@@ -845,6 +846,10 @@ fn content_with_decode_parameters_that_cannot_be_read_is_refused() {
         (format!("{filters} /F /ASCIIHexDecode"), row),
         (
             "/Filter [/Crypt /ASCIIHexDecode] /DecodeParms [<< /Name --1 >> null]".into(),
+            row,
+        ),
+        (
+            "/Filter [/Crypt /ASCIIHexDecode] /DecodeParms [<< /Name 7 >> null]".into(),
             row,
         ),
         (format!("{filters} /DecodeParms [null {up}]"), unknown_row),

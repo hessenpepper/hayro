@@ -416,7 +416,7 @@ pub enum DecodeFailure {
     ImageDecode,
     /// A data stream failed to decode.
     StreamDecode,
-    /// Only the start of a data stream decodes; the rest is damaged or missing.
+    /// Only a part of a data stream decodes; the rest is damaged or missing.
     Incomplete,
     /// The data can't be decrypted.
     Decrypt,
