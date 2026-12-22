@@ -751,6 +751,52 @@ fn content_with_filters_that_cannot_be_applied_is_refused() {
     }
 }
 
+/// A damaged stream is copied with the filters and parameters it is read with, under whichever
+/// keys the source has them, so the copy shows the same start of it.
+#[test]
+fn a_damaged_stream_is_copied_with_the_filters_it_is_read_with() {
+    // `1 w ` and a cut-off block, and `1 w ` as LZW data without its end mark.
+    let flate = ("[/ASCIIHexDecode /FlateDecode]", CUT_OFF, "[null null]");
+    let lzw = (
+        "[/AHx /LZW]",
+        "800C44077100>",
+        "[null << /EarlyChange 0 >>]",
+    );
+    for (filters, data, params) in [flate, lzw] {
+        for (filter_key, params_key) in
+            [("Filter", "DecodeParms"), ("F", "DP"), ("F", "DecodeParms")]
+        {
+            let stream = format!(
+                "<< /Length {} /{filter_key} {filters} /{params_key} {params} >>\nstream\n{data}\nendstream",
+                data.len()
+            );
+            let source = one_page("", "/Contents 4 0 R", &[&stream]);
+            let start = source.pages()[0].page_stream().unwrap().to_vec();
+            assert!(start.starts_with(b"1 w"), "{start:?}");
+
+            let page = extracted(&source, &[ExtractionQuery::Page(0)]);
+            assert_eq!(page.pages()[0].page_stream().unwrap(), start);
+            for query in [ExtractionQuery::Page(0), ExtractionQuery::XObject(0)] {
+                let copied = refusal(&source, query).unwrap();
+                let names = filters
+                    .replace("AHx", "ASCIIHexDecode")
+                    .replace("LZW]", "LZWDecode]");
+                assert!(copied.contains(&format!("/Filter {names}")), "{copied}");
+                assert!(
+                    copied.contains(&format!("stream\n{data}\nendstream")),
+                    "{copied}"
+                );
+                assert_eq!(copied.contains("/EarlyChange 0"), params.contains("Early"));
+                assert_eq!(copied.matches("/DecodeParms").count(), 1, "{copied}");
+                assert!(
+                    !copied.contains("/F [") && !copied.contains("/DP"),
+                    "{copied}"
+                );
+            }
+        }
+    }
+}
+
 /// A stream that can't be decrypted is refused, not copied as an empty one. One that is empty in
 /// the source is copied as that.
 #[test]
