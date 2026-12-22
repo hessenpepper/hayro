@@ -61,22 +61,44 @@ impl Filter {
         }
     }
 
-    /// [`Filter::apply`], but fails if Flate data is damaged or cut off, where that gives the
-    /// data up to there.
+    /// The name of the filter, not abbreviated.
+    pub fn name(&self) -> &'static [u8] {
+        match self {
+            Self::AsciiHexDecode => ASCII_HEX_DECODE,
+            Self::Ascii85Decode => ASCII85_DECODE,
+            Self::LzwDecode => LZW_DECODE,
+            Self::FlateDecode => FLATE_DECODE,
+            Self::RunLengthDecode => RUN_LENGTH_DECODE,
+            Self::CcittFaxDecode => CCITTFAX_DECODE,
+            Self::Jbig2Decode => JBIG2_DECODE,
+            Self::DctDecode => DCT_DECODE,
+            Self::JpxDecode => JPX_DECODE,
+            Self::Crypt => CRYPT,
+        }
+    }
+
+    /// [`Filter::apply`], but fails with [`DecodeFailure::Incomplete`] where that gives the data
+    /// without what is damaged or cut off. An image filter is applied as there.
     pub(crate) fn apply_in_full(
         &self,
         data: &[u8],
         params: &Dict<'_>,
         image_params: &ImageDecodeParams,
     ) -> Result<FilterResult<'static>, DecodeFailure> {
-        if *self != Self::FlateDecode {
-            return self.apply(data, params, image_params);
+        let (decoded, is_all) = match self {
+            Self::AsciiHexDecode => ascii_hex::decode_checked(data),
+            Self::Ascii85Decode => ascii_85::decode_checked(data),
+            Self::RunLengthDecode => run_length::decode_checked(data),
+            Self::LzwDecode => lzw_flate::lzw::decode_checked(data, params),
+            Self::FlateDecode => lzw_flate::flate::decode_checked(data, params),
+            _ => return self.apply(data, params, image_params),
         }
+        .ok_or(DecodeFailure::StreamDecode)?;
 
-        match lzw_flate::flate::decode_checked(data, params) {
-            (Some(decoded), true) => Ok(FilterResult::from_data(decoded)),
-            (Some(_), false) => Err(DecodeFailure::Incomplete),
-            (None, _) => Err(DecodeFailure::StreamDecode),
+        if is_all {
+            Ok(FilterResult::from_data(decoded))
+        } else {
+            Err(DecodeFailure::Incomplete)
         }
     }
 

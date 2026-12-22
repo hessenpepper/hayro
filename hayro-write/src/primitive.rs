@@ -1,18 +1,18 @@
 use crate::{
-    ExtractionContext, Unreadable, UnreadablePart, checked_entries, checked_entry, checked_items,
-    raw_data, resolved_entry,
+    ExtractionContext, Unreadable, UnreadablePart, checked_entries, checked_items, raw_data,
+    resolved_entry, unreadable_stream,
 };
 use hayro_syntax::Filter;
+use hayro_syntax::Pdf;
 use hayro_syntax::object;
 use hayro_syntax::object::dict::keys::{
-    AF, DECODE_PARMS, DP, FILTER, LAST_MODIFIED, LENGTH, METADATA, OC, OPI, PIECE_INFO, PT_DATA,
+    AF, DECODE_PARMS, DP, F, FILTER, LAST_MODIFIED, LENGTH, METADATA, OC, OPI, PIECE_INFO, PT_DATA,
     REF, STRUCT_PARENT, STRUCT_PARENTS,
 };
 use hayro_syntax::object::{MaybeRef, Null, Number, Stream};
-use hayro_syntax::object::{Object, array, dict};
+use hayro_syntax::object::{Object, dict};
 use pdf_writer::{Chunk, Dict, Obj, Ref};
 use std::ops::Deref;
-use std::ops::DerefMut;
 
 pub(crate) trait WriteDirect {
     /// Writes `self` to `obj`, or stops at something that can't be read. What was written
@@ -170,60 +170,74 @@ pub(crate) fn write_stream(
     id: Ref,
     ctx: &mut ExtractionContext<'_>,
 ) -> Result<(), Unreadable> {
-    let data = raw_data(stream)?;
-    let mut obj = chunk.stream(id, &data);
-    let dict = stream.dict();
-
-    if stream.filters().first() != Some(&Filter::Crypt) {
-        return write_dict(dict, obj.deref_mut(), ctx, &[LENGTH]);
+    if stream.filters().first() == Some(&Filter::Crypt) {
+        return write_decrypted_stream(stream, chunk, id, ctx);
     }
 
-    write_dict(
-        dict,
-        obj.deref_mut(),
-        ctx,
-        &[LENGTH, FILTER, DECODE_PARMS, DP],
-    )?;
-    write_filters(stream, obj.deref_mut(), ctx)
+    let data = raw_data(stream)?;
+    write_dict(stream.dict(), &mut chunk.stream(id, &data), ctx, &[LENGTH])
 }
 
-/// Writes how `stream`'s raw data is encoded to the dictionary of its copy. The raw data is
-/// decrypted, so a crypt filter is left out.
+/// Writes a stream whose filters have to be read: they are written anew.
+pub(crate) fn write_decrypted_stream(
+    stream: &Stream<'_>,
+    chunk: &mut Chunk,
+    id: Ref,
+    ctx: &mut ExtractionContext<'_>,
+) -> Result<(), Unreadable> {
+    let data = raw_data(stream)?;
+    let mut obj = chunk.stream(id, &data);
+    write_dict(
+        stream.dict(),
+        &mut obj,
+        ctx,
+        &[LENGTH, F, FILTER, DECODE_PARMS, DP],
+    )?;
+    write_filters(stream, &mut obj, ctx)
+}
+
+/// Writes how `stream`'s raw data is encoded to the dictionary of its copy: the filters its data
+/// is decoded with, whichever keys they are under in the source. The raw data is decrypted, so a
+/// crypt filter is left out.
 pub(crate) fn write_filters(
     stream: &Stream<'_>,
     out: &mut Dict<'_>,
     ctx: &mut ExtractionContext<'_>,
 ) -> Result<(), Unreadable> {
-    let dict = stream.dict();
-
-    if stream.filters().first() != Some(&Filter::Crypt) {
-        for key in [FILTER, DECODE_PARMS, DP] {
-            if let Some(value) = checked_entry(dict, key)? {
-                value.write_direct(out.insert(pdf_writer::Name(key)), ctx)?;
-            }
-        }
+    let mut filters = stream
+        .checked_filters()
+        .map_err(|_| unreadable_filters(stream, ctx.pdf))?;
+    if filters.first().is_some_and(|(f, _)| *f == Filter::Crypt) {
+        filters.remove(0);
+    }
+    if filters.is_empty() {
         return Ok(());
     }
 
-    for (key, sources) in [(FILTER, &[FILTER][..]), (DECODE_PARMS, &[DECODE_PARMS, DP])] {
-        for source in sources {
-            resolved_entry(dict, source, ctx.pdf)?;
-        }
-        let rest: Vec<_> = sources
-            .iter()
-            .find_map(|source| dict.get::<array::Array<'_>>(source))
-            .map(|array| checked_items(&array).skip(1).collect::<Result<_, _>>())
-            .transpose()?
-            .unwrap_or_default();
-
-        if !rest.is_empty() {
-            let mut array = out.insert(pdf_writer::Name(key)).array();
-            for item in rest {
-                item.write_direct(array.push(), ctx)?;
-            }
+    out.insert(pdf_writer::Name(FILTER))
+        .array()
+        .items(filters.iter().map(|(f, _)| pdf_writer::Name(f.name())));
+    let mut all = out.insert(pdf_writer::Name(DECODE_PARMS)).array();
+    for (_, params) in &filters {
+        if params.is_empty() {
+            all.item(pdf_writer::Null);
+        } else {
+            params.write_direct(all.push(), ctx)?;
         }
     }
     Ok(())
+}
+
+/// What of `stream`'s filters can't be read: the entry or item, if it is one, else the stream.
+fn unreadable_filters(stream: &Stream<'_>, pdf: &Pdf) -> Unreadable {
+    let check = |key| match resolved_entry(stream.dict(), key, pdf)? {
+        Some(Object::Array(items)) => checked_items(&items).try_for_each(|item| item.map(drop)),
+        _ => Ok(()),
+    };
+    [F, FILTER, DP, DECODE_PARMS]
+        .into_iter()
+        .find_map(|key| check(key).err())
+        .unwrap_or_else(|| unreadable_stream(stream))
 }
 
 const IGNORE_KEYS: &[&[u8]] = &[

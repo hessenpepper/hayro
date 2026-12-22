@@ -3,11 +3,12 @@ use crate::object::Dict;
 use crate::object::dict::keys::{BITS_PER_COMPONENT, COLORS, COLUMNS, PREDICTOR};
 use alloc::vec::Vec;
 
-pub(crate) fn apply(data: Vec<u8>, params: &Dict<'_>) -> Option<Vec<u8>> {
+/// The data without its predictor, and whether that could be undone for all of it.
+pub(crate) fn apply(data: Vec<u8>, params: &Dict<'_>) -> Option<(Vec<u8>, bool)> {
     let predictor = params.get::<u32>(PREDICTOR).unwrap_or(1);
 
     if predictor == 1 {
-        return Some(data);
+        return Some((data, true));
     }
 
     let colors = params.get::<usize>(COLORS).unwrap_or(1);
@@ -26,7 +27,10 @@ pub(crate) fn apply(data: Vec<u8>, params: &Dict<'_>) -> Option<Vec<u8>> {
     }
 
     match predictor {
-        2 => Some(tiff(data, colors, bits_per_component, columns, row_len)),
+        2 => Some((
+            tiff(data, colors, bits_per_component, columns, row_len),
+            true,
+        )),
         10..=15 => Some(png(data, bits_per_pixel.div_ceil(8), row_len)),
         _ => None,
     }
@@ -70,7 +74,8 @@ fn tiff(
     data
 }
 
-fn png(mut data: Vec<u8>, bytes_per_pixel: usize, row_len: usize) -> Vec<u8> {
+fn png(mut data: Vec<u8>, bytes_per_pixel: usize, row_len: usize) -> (Vec<u8>, bool) {
+    let mut is_all = true;
     let mut src = 0;
     let mut dst = 0;
 
@@ -84,6 +89,8 @@ fn png(mut data: Vec<u8>, bytes_per_pixel: usize, row_len: usize) -> Vec<u8> {
 
         if let Some(filter) = RowFilter::from_u8(filter) {
             png::unfilter_row(filter, bytes_per_pixel, previous, &mut rest[..len]);
+        } else {
+            is_all = false;
         }
 
         src += row_len + 1;
@@ -92,5 +99,5 @@ fn png(mut data: Vec<u8>, bytes_per_pixel: usize, row_len: usize) -> Vec<u8> {
 
     data.truncate(dst);
 
-    data
+    (data, is_all)
 }

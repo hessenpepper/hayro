@@ -6,6 +6,11 @@ pub(crate) fn decode(data: &[u8]) -> Option<Vec<u8>> {
     decode_into(data)
 }
 
+/// What [`decode`] gives, and whether that is all of it: the data has its end mark.
+pub(crate) fn decode_checked(data: &[u8]) -> Option<(Vec<u8>, bool)> {
+    Some((decode(data)?, data.contains(&b'>')))
+}
+
 pub(crate) fn decode_into<B: ByteBuf>(data: &[u8]) -> Option<B> {
     let mut has_whitespace = false;
     let mut end = data.len();

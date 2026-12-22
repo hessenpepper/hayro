@@ -3,6 +3,11 @@ use crate::trivia::is_white_space_character;
 use alloc::vec::Vec;
 
 pub(crate) fn decode(data: &[u8]) -> Option<Vec<u8>> {
+    decode_checked(data).map(|(decoded, _)| decoded)
+}
+
+/// What [`decode`] gives, and whether that is all of it: the data has its end mark.
+pub(crate) fn decode_checked(data: &[u8]) -> Option<(Vec<u8>, bool)> {
     const POW_85: [u32; 5] = [52200625, 614125, 7225, 85, 1];
 
     let mut reader = Reader::new(data);
@@ -60,7 +65,7 @@ pub(crate) fn decode(data: &[u8]) -> Option<Vec<u8>> {
             // Be lenient and accept what we have (see PDFBOX-5910).
             flush_group(&mut group, &mut decoded)?;
 
-            return Some(decoded);
+            return Some((decoded, false));
         };
 
         match b {
@@ -79,7 +84,7 @@ pub(crate) fn decode(data: &[u8]) -> Option<Vec<u8>> {
                 // Lenient: accept a missing `>`.
                 flush_group(&mut group, &mut decoded)?;
 
-                return Some(decoded);
+                return Some((decoded, true));
             }
             _ => return None,
         }

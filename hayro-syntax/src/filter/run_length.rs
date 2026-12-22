@@ -3,6 +3,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 pub(crate) fn decode(data: &[u8]) -> Option<Vec<u8>> {
+    decode_checked(data).map(|(decoded, _)| decoded)
+}
+
+/// What [`decode`] gives, and whether that is all of it: the data decodes up to its
+/// end mark.
+pub(crate) fn decode_checked(data: &[u8]) -> Option<(Vec<u8>, bool)> {
     let mut reader = Reader::new(data);
     let mut decoded = vec![];
 
@@ -10,11 +16,11 @@ pub(crate) fn decode(data: &[u8]) -> Option<Vec<u8>> {
         let length = reader.read_byte()?;
 
         match length {
-            128 => break,
+            128 => return Some((decoded, true)),
             0..=127 => {
                 // PDFBOX-3990, just abort early if stream is invalid.
                 let Some(bytes) = reader.read_bytes(length as usize + 1) else {
-                    break;
+                    return Some((decoded, false));
                 };
 
                 decoded.extend(bytes);
@@ -27,8 +33,6 @@ pub(crate) fn decode(data: &[u8]) -> Option<Vec<u8>> {
             }
         }
     }
-
-    Some(decoded)
 }
 
 #[cfg(test)]

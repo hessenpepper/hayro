@@ -4,7 +4,10 @@ use crate::crypto::DecryptionTarget;
 use crate::filter::Filter;
 use crate::object::Dict;
 use crate::object::Name;
-use crate::object::dict::keys::{DECODE_PARMS, DP, F, FILTER, IDENTITY, LENGTH, NAME, TYPE, XREF};
+use crate::object::dict::keys::{
+    BITS_PER_COMPONENT, COLORS, COLUMNS, DECODE_PARMS, DP, EARLY_CHANGE, F, FILTER, IDENTITY,
+    LENGTH, NAME, PREDICTOR, TYPE, XREF,
+};
 use crate::object::{Array, MaybeRef, ObjectIdentifier, UnreadableObject};
 use crate::object::{Object, ObjectLike, ObjectRefLike};
 use crate::reader::Reader;
@@ -12,6 +15,7 @@ use crate::reader::{Readable, ReaderContext, ReaderExt};
 use crate::trivia::is_white_space_character;
 use crate::util::find_needle;
 use alloc::borrow::Cow;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::{Debug, Display, Formatter};
 use smallvec::SmallVec;
@@ -74,46 +78,99 @@ impl<'a> Stream<'a> {
         self.filters_and_params().filters
     }
 
-    /// Check that the stream says how its data is encoded: every filter it names can be
-    /// read and is a known one, and its decode parameters can be read.
+    /// Return the filters that are applied to the stream, each with its decode parameters, or an
+    /// error if any of it can't be read, isn't known or would be passed over.
     ///
-    /// [`Stream::filters`] and the functions that decode leave out a filter they can't read or
-    /// don't know, so their data may still be encoded. A reference that leads nowhere is an error
-    /// here, since the data was most likely encoded.
-    pub fn check_filters(&self) -> Result<(), DecodeFailure> {
-        let read = |value: Result<MaybeRef<Object<'a>>, UnreadableObject>| match value.ok()? {
-            MaybeRef::Ref(r) => self.dict.ctx().xref().get::<Object<'a>>(r.into()),
-            MaybeRef::NotRef(object) => Some(object),
+    /// [`Stream::filters`] and the functions that decode leave out what they can't read, so their
+    /// data may still be encoded. A reference that leads nowhere is an error here, since the data
+    /// was most likely encoded.
+    pub fn checked_filters(&self) -> Result<SmallVec<[(Filter, Dict<'a>); 2]>, DecodeFailure> {
+        self.read_filters().ok_or(DecodeFailure::StreamDecode)
+    }
+
+    fn read_filters(&self) -> Option<SmallVec<[(Filter, Dict<'a>); 2]>> {
+        // An array stands for its items, anything else for itself.
+        let items = |value| {
+            Some(match self.read_entry(value)? {
+                Object::Null(_) => (vec![], false),
+                Object::Array(array) => {
+                    let items = array.checked_iter().map(|item| self.read_entry(item));
+                    (items.collect::<Option<Vec<_>>>()?, true)
+                }
+                object => (vec![object], false),
+            })
         };
-        let known = |object: Object<'a>| {
-            object
-                .into_name()
-                .is_some_and(|name| Filter::from_name(name).is_some())
+        // Of two keys for the same thing, one would be passed over.
+        let entry = |keys: [&[u8]; 2]| {
+            let mut found = keys
+                .into_iter()
+                .filter_map(|key| self.dict.checked_entry(key))
+                .map(items)
+                .collect::<Option<Vec<_>>>()?;
+            found.retain(|(items, is_array)| *is_array || !items.is_empty());
+            (found.len() < 2).then(|| found.pop().unwrap_or_default())
         };
 
-        for (key, is_filter) in [
-            (F, true),
-            (FILTER, true),
-            (DP, false),
-            (DECODE_PARMS, false),
-        ] {
-            let Some(value) = self.dict.checked_entry(key) else {
-                continue;
-            };
-            let valid = match read(value) {
-                None => false,
-                Some(Object::Null(_)) => true,
-                Some(Object::Array(items)) => items
-                    .checked_iter()
-                    .all(|item| read(item).is_some_and(|item| !is_filter || known(item))),
-                Some(object) => !is_filter || known(object),
-            };
-            if !valid {
-                return Err(DecodeFailure::StreamDecode);
-            }
+        let (filters, are_filters_array) = entry([F, FILTER])?;
+        let (params, are_params_array) = entry([DP, DECODE_PARMS])?;
+        let mut params = params
+            .into_iter()
+            .map(|params| match params {
+                Object::Null(_) => Some(Dict::default()),
+                Object::Dict(params) => self.reads_in_full(&params).then_some(params),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        // The functions that decode pass over parameters that don't match the filters.
+        let used = if are_params_array == are_filters_array {
+            filters.len()
+        } else {
+            0
+        };
+        if params.iter().skip(used).any(|params| !params.is_empty()) {
+            return None;
+        }
+        params.resize_with(filters.len(), Dict::default);
+
+        filters
+            .into_iter()
+            .map(|filter| Filter::from_name(filter.into_name()?))
+            .zip(params)
+            .map(|(filter, params)| Some((filter?, params)))
+            .collect()
+    }
+
+    /// Whether every value of these decode parameters can be read, as the type a decoder reads it
+    /// as. The decoders take the default otherwise.
+    fn reads_in_full(&self, params: &Dict<'a>) -> bool {
+        fn has<'a, T: ObjectLike<'a>>(params: &Dict<'a>, key: &[u8]) -> bool {
+            params.get::<T>(key).is_some()
         }
 
-        Ok(())
+        params.checked_entries().all(|(key, value)| {
+            let key = key.as_ref();
+            match self.read_entry(value) {
+                None => false,
+                Some(Object::Null(_)) => true,
+                Some(_) => match key {
+                    PREDICTOR => has::<u32>(params, key),
+                    COLORS | BITS_PER_COMPONENT | COLUMNS => has::<usize>(params, key),
+                    EARLY_CHANGE => has::<u8>(params, key),
+                    NAME => has::<Name<'_>>(params, key),
+                    _ => true,
+                },
+            }
+        })
+    }
+
+    fn read_entry(
+        &self,
+        value: Result<MaybeRef<Object<'a>>, UnreadableObject>,
+    ) -> Option<Object<'a>> {
+        match value.ok()? {
+            MaybeRef::Ref(r) => self.dict.ctx().xref().get::<Object<'a>>(r.into()),
+            MaybeRef::NotRef(object) => Some(object),
+        }
     }
 
     /// Return the decoded data of the stream.
@@ -128,16 +185,23 @@ impl<'a> Stream<'a> {
         self.decoded()
     }
 
-    /// Return the decoded data of a stream that doesn't use an image filter, or
-    /// [`DecodeFailure::Incomplete`] where [`Stream::decoded_data`] returns the data up to where
-    /// it is damaged or cut off, and [`DecodeFailure::Decrypt`] where that returns nothing.
-    /// Fails as well where [`Stream::check_filters`] does.
+    /// Return the decoded data of a stream that doesn't use an image filter, if that is all of it:
+    /// its filters and their parameters can be read ([`Stream::checked_filters`]) and each decoder
+    /// gets to the end mark of its data without passing over any.
+    ///
+    /// Fails with [`DecodeFailure::Incomplete`] where [`Stream::decoded_data`] returns the data up
+    /// to where it is damaged or cut off. Copying a page asks this function and no other.
     pub fn decoded_in_full(&self) -> Result<Cow<'a, [u8]>, DecodeFailure> {
         self.check_no_image_filter()?;
-        self.check_filters()?;
+        let filters = self.checked_filters()?;
         let data = self.checked_raw_data()?;
-        self.decode(data, &ImageDecodeParams::default(), Filter::apply_in_full)
-            .map(|r| r.data)
+        self.decode(
+            data,
+            &filters,
+            &ImageDecodeParams::default(),
+            Filter::apply_in_full,
+        )
+        .map(|r| r.data)
     }
 
     fn check_no_image_filter(&self) -> Result<(), DecodeFailure> {
@@ -161,12 +225,15 @@ impl<'a> Stream<'a> {
         &self,
         image_params: &ImageDecodeParams,
     ) -> Result<FilterResult<'a>, DecodeFailure> {
-        self.decode(self.raw_data(), image_params, Filter::apply)
+        let FiltersAndParams { filters, params } = self.filters_and_params();
+        let filters: SmallVec<[_; 2]> = filters.into_iter().zip(params).collect();
+        self.decode(self.raw_data(), &filters, image_params, Filter::apply)
     }
 
     fn decode(
         &self,
         data: Cow<'a, [u8]>,
+        filters: &[(Filter, Dict<'a>)],
         image_params: &ImageDecodeParams,
         apply: ApplyFilter,
     ) -> Result<FilterResult<'a>, DecodeFailure> {
@@ -177,16 +244,9 @@ impl<'a> Stream<'a> {
             return Err(DecodeFailure::StreamDecode);
         }
 
-        let filters_and_params = self.filters_and_params();
-
         let mut current: Option<FilterResult<'a>> = None;
 
-        for (i, (filter, params)) in filters_and_params
-            .filters
-            .iter()
-            .zip(filters_and_params.params.iter())
-            .enumerate()
-        {
+        for (i, (filter, params)) in filters.iter().enumerate() {
             if i == 0 && *filter == Filter::Crypt {
                 continue;
             }

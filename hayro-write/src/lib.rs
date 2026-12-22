@@ -11,7 +11,7 @@ well-documented.
 pub mod incremental;
 mod primitive;
 
-use crate::primitive::{WriteDirect, write_filters, write_indirect, write_stream};
+use crate::primitive::{WriteDirect, write_decrypted_stream, write_filters, write_indirect};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use hayro_syntax::object;
@@ -245,8 +245,8 @@ fn unreadable_entry(dict: &object::Dict<'_>, key: &[u8]) -> Unreadable {
 }
 
 /// Checks the attributes `page` may inherit: the first value from the page up the page tree must
-/// be readable, and an array's items too. `Page` itself reads past one that isn't, to the next
-/// node or the default.
+/// be readable, and an array's items too, and the resources and each category of them must be a
+/// dictionary. `Page` itself reads past one that isn't, to the next node or the default.
 fn check_attributes(page: &Page<'_>, pdf: &Pdf) -> Result<(), Unreadable> {
     for key in [RESOURCES, MEDIA_BOX, CROP_BOX, ROTATE] {
         for node in iter::once(page.raw()).chain(page.ancestors().iter().rev()) {
@@ -261,9 +261,14 @@ fn check_attributes(page: &Page<'_>, pdf: &Pdf) -> Result<(), Unreadable> {
                 }
                 Object::Dict(resources) if key == RESOURCES => {
                     for (category, _) in RESOURCE_CATEGORIES {
-                        resolved_entry(&resources, category, pdf)?;
+                        if resolved_entry(&resources, category, pdf)?.is_some()
+                            && resources.get::<object::Dict<'_>>(category).is_none()
+                        {
+                            return Err(unreadable_entry(&resources, category));
+                        }
                     }
                 }
+                _ if key == RESOURCES => return Err(unreadable_entry(node, key)),
                 _ => {}
             }
             break;
@@ -419,7 +424,9 @@ fn write_page(
                     .stream(stream_ref, &content)
                     .filter(Filter::FlateDecode);
             }
-            Content::Damaged(stream) => write_stream(&stream, chunk, stream_ref, ctx)?,
+            Content::Damaged(stream) => {
+                write_decrypted_stream(&stream, chunk, stream_ref, ctx)?;
+            }
         }
         ctx.cached_content_streams.insert(page_idx, stream_ref);
 

@@ -5,13 +5,14 @@ pub(crate) mod flate {
 
     /// The data, up to where it is damaged or cut off.
     pub(crate) fn decode(data: &[u8], params: &Dict<'_>) -> Option<Vec<u8>> {
-        decode_checked(data, params).0
+        decode_checked(data, params).map(|(decoded, _)| decoded)
     }
 
     /// What [`decode`] gives, and whether that is all of it: the data decodes up to its end mark.
-    pub(crate) fn decode_checked(data: &[u8], params: &Dict<'_>) -> (Option<Vec<u8>>, bool) {
+    pub(crate) fn decode_checked(data: &[u8], params: &Dict<'_>) -> Option<(Vec<u8>, bool)> {
         let (decoded, end) = inflate_leniently(data);
-        (predictor::apply(decoded, params), end == End::Marked)
+        let (decoded, is_all) = predictor::apply(decoded, params)?;
+        Some((decoded, is_all && end == End::Marked))
     }
 
     fn inflate_leniently(data: &[u8]) -> (Vec<u8>, End) {
@@ -137,13 +138,19 @@ pub(crate) mod lzw {
     use alloc::vec::Vec;
 
     pub(crate) fn decode(data: &[u8], params: &Dict<'_>) -> Option<Vec<u8>> {
+        decode_checked(data, params).map(|(decoded, _)| decoded)
+    }
+
+    /// What [`decode`] gives, and whether that is all of it: the data decodes up to its
+    /// end mark.
+    pub(crate) fn decode_checked(data: &[u8], params: &Dict<'_>) -> Option<(Vec<u8>, bool)> {
         let early_change = params
             .get::<u8>(EARLY_CHANGE)
             .map(|e| e != 0)
             .unwrap_or(true);
-        let decoded = decode_impl(data, early_change)?;
-
-        predictor::apply(decoded, params)
+        let (decoded, is_marked) = decode_impl(data, early_change)?;
+        let (decoded, is_all) = predictor::apply(decoded, params)?;
+        Some((decoded, is_all && is_marked))
     }
 
     const CLEAR_TABLE: usize = 256;
@@ -151,7 +158,8 @@ pub(crate) mod lzw {
     const MAX_ENTRIES: usize = 4096;
     const INITIAL_SIZE: u16 = 258;
 
-    fn decode_impl(data: &[u8], early_change: bool) -> Option<Vec<u8>> {
+    /// The decoded data, and whether it ends at the end mark.
+    fn decode_impl(data: &[u8], early_change: bool) -> Option<(Vec<u8>, bool)> {
         let mut table = Table::new(early_change);
         let mut bit_size = table.code_length();
         let mut reader = BitReader::new(data);
@@ -162,7 +170,7 @@ pub(crate) mod lzw {
             let next = match reader.read(bit_size) {
                 Some(code) => code as usize,
                 None => {
-                    return Some(decoded);
+                    return Some((decoded, false));
                 }
             };
 
@@ -172,7 +180,7 @@ pub(crate) mod lzw {
                     prev = None;
                     bit_size = table.code_length();
                 }
-                EOD => return Some(decoded),
+                EOD => return Some((decoded, true)),
                 new => {
                     if new > table.size() {
                         return None;
@@ -298,7 +306,7 @@ mod tests {
 
     #[test]
     fn flate_is_complete_up_to_its_end_mark() {
-        let is_complete = |data: &[u8]| flate::decode_checked(data, &Dict::default()).1;
+        let is_complete = |data: &[u8]| flate::decode_checked(data, &Dict::default()).unwrap().1;
         // `Lorem Lorem`, stored in two blocks, the second the last one.
         let blocks = b"\x00\x06\x00\xf9\xffLorem \x01\x05\x00\xfa\xffLorem";
         assert!(is_complete(blocks));
