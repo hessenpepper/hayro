@@ -704,6 +704,53 @@ fn damaged_flate_data_is_copied_unchanged_or_refused() {
     }
 }
 
+/// A content stream whose filters or decode parameters can't be read or aren't known reads as
+/// not encoded. It is refused, not copied as if what it holds were the page's operators.
+#[test]
+fn content_with_filters_that_cannot_be_applied_is_refused() {
+    let good = "<< /Length 3 >>\nstream\n3 w\nendstream";
+    let source = |entries: &str, contents: &str| {
+        let middle = format!("<< /Length 7 {entries} >>\nstream\n342077>\nendstream");
+        one_page("", &format!("/Contents {contents}"), &[good, &middle, good])
+    };
+    let queries = [ExtractionQuery::Page(0), ExtractionQuery::XObject(0)];
+
+    for entries in [
+        "/Filter --1",
+        "/Filter /NoSuchDecode",
+        "/Filter 7",
+        "/Filter 99 0 R",
+        "/Filter [/ASCIIHexDecode /NoSuchDecode]",
+        "/Filter [--1 /ASCIIHexDecode]",
+        "/Filter [/ASCIIHexDecode null]",
+        "/Filter /ASCIIHexDecode /DecodeParms --1",
+        "/Filter [/ASCIIHexDecode] /DecodeParms [--1]",
+    ] {
+        for contents in ["5 0 R", "[4 0 R 5 0 R 6 0 R]"] {
+            for query in queries {
+                let refused = refusal(&source(entries, contents), query)
+                    .expect_err(&format!("{entries} {contents}"));
+                assert_eq!(refused.object, Some(ObjectIdentifier::new(5, 0)));
+                assert_eq!(refused.part, UnreadablePart::Stream);
+            }
+        }
+    }
+
+    for (entries, content) in [
+        ("", "3 w 342077> 3 w "),
+        ("/Filter null /DecodeParms null", "3 w 342077> 3 w "),
+        ("/Filter []", "3 w 342077> 3 w "),
+        ("/Filter /ASCIIHexDecode", "3 w 4 w 3 w "),
+        ("/Filter [/AHx] /DecodeParms [null]", "3 w 4 w 3 w "),
+    ] {
+        let source = source(entries, "[4 0 R 5 0 R 6 0 R]");
+        let out = extracted(&source, &queries[..1]);
+        let copied = out.pages()[0].page_stream().unwrap().to_vec();
+        assert_eq!(String::from_utf8(copied).unwrap(), content, "{entries}");
+        assert!(refusal(&source, queries[1]).is_ok(), "{entries}");
+    }
+}
+
 /// A stream that can't be decrypted is refused, not copied as an empty one. One that is empty in
 /// the source is copied as that.
 #[test]

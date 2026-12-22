@@ -5,7 +5,7 @@ use crate::filter::Filter;
 use crate::object::Dict;
 use crate::object::Name;
 use crate::object::dict::keys::{DECODE_PARMS, DP, F, FILTER, IDENTITY, LENGTH, NAME, TYPE, XREF};
-use crate::object::{Array, ObjectIdentifier};
+use crate::object::{Array, MaybeRef, ObjectIdentifier, UnreadableObject};
 use crate::object::{Object, ObjectLike, ObjectRefLike};
 use crate::reader::Reader;
 use crate::reader::{Readable, ReaderContext, ReaderExt};
@@ -74,6 +74,48 @@ impl<'a> Stream<'a> {
         self.filters_and_params().filters
     }
 
+    /// Check that the stream says how its data is encoded: every filter it names can be
+    /// read and is a known one, and its decode parameters can be read.
+    ///
+    /// [`Stream::filters`] and the functions that decode leave out a filter they can't read or
+    /// don't know, so their data may still be encoded. A reference that leads nowhere is an error
+    /// here, since the data was most likely encoded.
+    pub fn check_filters(&self) -> Result<(), DecodeFailure> {
+        let read = |value: Result<MaybeRef<Object<'a>>, UnreadableObject>| match value.ok()? {
+            MaybeRef::Ref(r) => self.dict.ctx().xref().get::<Object<'a>>(r.into()),
+            MaybeRef::NotRef(object) => Some(object),
+        };
+        let known = |object: Object<'a>| {
+            object
+                .into_name()
+                .is_some_and(|name| Filter::from_name(name).is_some())
+        };
+
+        for (key, is_filter) in [
+            (F, true),
+            (FILTER, true),
+            (DP, false),
+            (DECODE_PARMS, false),
+        ] {
+            let Some(value) = self.dict.checked_entry(key) else {
+                continue;
+            };
+            let valid = match read(value) {
+                None => false,
+                Some(Object::Null(_)) => true,
+                Some(Object::Array(items)) => items
+                    .checked_iter()
+                    .all(|item| read(item).is_some_and(|item| !is_filter || known(item))),
+                Some(object) => !is_filter || known(object),
+            };
+            if !valid {
+                return Err(DecodeFailure::StreamDecode);
+            }
+        }
+
+        Ok(())
+    }
+
     /// Return the decoded data of the stream.
     pub fn decoded(&self) -> Result<Cow<'a, [u8]>, DecodeFailure> {
         self.decoded_image(&ImageDecodeParams::default())
@@ -89,8 +131,10 @@ impl<'a> Stream<'a> {
     /// Return the decoded data of a stream that doesn't use an image filter, or
     /// [`DecodeFailure::Incomplete`] where [`Stream::decoded_data`] returns the data up to where
     /// it is damaged or cut off, and [`DecodeFailure::Decrypt`] where that returns nothing.
+    /// Fails as well where [`Stream::check_filters`] does.
     pub fn decoded_in_full(&self) -> Result<Cow<'a, [u8]>, DecodeFailure> {
         self.check_no_image_filter()?;
+        self.check_filters()?;
         let data = self.checked_raw_data()?;
         self.decode(data, &ImageDecodeParams::default(), Filter::apply_in_full)
             .map(|r| r.data)
