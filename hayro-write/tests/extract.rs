@@ -857,6 +857,46 @@ fn content_with_decode_parameters_that_cannot_be_read_is_refused() {
     }
 }
 
+/// Data that ends before its end mark may lack its last part, whatever the filter. On its own it
+/// is copied as it is; to be joined with other streams it would have to be all there.
+#[test]
+fn content_that_ends_before_its_end_mark_is_copied_unchanged_or_refused() {
+    let good = "<< /Length 3 >>\nstream\n3 w\nendstream";
+    for (filter, whole, cut_off) in [
+        ("[/AHx /LZW]", "800C4407710404>", "800C44077100>"),
+        ("[/AHx /RL]", "0331207720033220772080>", "0331207720033220>"),
+        ("[/AHx /Fl]", "010400fbff31207720>", "000400fbff31207720>"),
+        ("/A85", "0d(Z_~>", "0d(Z_"),
+        ("/AHx", "31207720>", "31207720"),
+    ] {
+        let page = |data: &str, contents: &str| {
+            let stream = format!(
+                "<< /Length {} /Filter {filter} >>\nstream\n{data}\nendstream",
+                data.len()
+            );
+            one_page("", &format!("/Contents {contents}"), &[good, &stream, good])
+        };
+        for query in [ExtractionQuery::Page(0), ExtractionQuery::XObject(0)] {
+            for contents in ["5 0 R", "[4 0 R 5 0 R 6 0 R]"] {
+                let copied = refusal(&page(whole, contents), query);
+                assert!(copied.unwrap().contains("/Filter /FlateDecode"), "{filter}");
+            }
+
+            let source = page(cut_off, "5 0 R");
+            assert!(source.pages()[0].page_stream().unwrap().starts_with(b"1 w"));
+            let copied = refusal(&source, query).unwrap();
+            assert!(
+                copied.contains(&format!("stream\n{cut_off}\nendstream")),
+                "{copied}"
+            );
+
+            let refused = refusal(&page(cut_off, "[4 0 R 5 0 R 6 0 R]"), query).expect_err(filter);
+            assert_eq!(refused.object, Some(ObjectIdentifier::new(5, 0)));
+            assert_eq!(refused.part, UnreadablePart::Stream);
+        }
+    }
+}
+
 /// A stream that can't be decrypted is refused, not copied as an empty one. One that is empty in
 /// the source is copied as that.
 #[test]
