@@ -797,6 +797,66 @@ fn a_damaged_stream_is_copied_with_the_filters_it_is_read_with() {
     }
 }
 
+/// Decode parameters a decoder would take the default for, or pass over, are not read in full:
+/// the operators that come out are not the page's.
+#[test]
+fn content_with_decode_parameters_that_cannot_be_read_is_refused() {
+    let good = "<< /Length 3 >>\nstream\n3 w\nendstream";
+    // `4 w ` as a row of the PNG predictor `Up`, and with a row type there is not.
+    let row = "010500faff0234207720>";
+    let unknown_row = "010500faff0934207720>";
+    let source = |entries: &str, data: &str| {
+        let middle = format!(
+            "<< /Length {} {entries} >>\nstream\n{data}\nendstream",
+            data.len()
+        );
+        one_page("", "/Contents [4 0 R 5 0 R 6 0 R]", &[good, &middle, good])
+    };
+    let queries = [ExtractionQuery::Page(0), ExtractionQuery::XObject(0)];
+    let filters = "/Filter [/ASCIIHexDecode /FlateDecode]";
+    let up = "<< /Predictor 12 /Columns 4 >>";
+
+    let read = source(&format!("{filters} /DecodeParms [null {up}]"), row);
+    let out = extracted(&read, &queries[..1]);
+    assert_eq!(out.pages()[0].page_stream().unwrap(), b"3 w 4 w  3 w ");
+    assert!(refusal(&read, queries[1]).is_ok());
+
+    let all = |params: &str| (format!("{filters} /DecodeParms {params}"), row);
+    let one = |params: &str| all(&format!("[null << {params} >>]"));
+    for (entries, data) in [
+        one("/Predictor --1"),
+        one("/Predictor /Up"),
+        one("/Predictor 99 0 R"),
+        one("/Predictor 12 /Columns --1"),
+        one("/Predictor 12 /Columns 4 /Colors (1)"),
+        one("/Predictor 12 /Columns 4 /BitsPerComponent --1"),
+        one("/Predictor 12 /Columns 4 /EarlyChange --1"),
+        one("/Predictor 12 /Columns 4 /Unknown --1"),
+        all("[null 12]"),
+        // Not one for each filter.
+        all(up),
+        all(&format!("[null null {up}]")),
+        (format!("/Filter /ASCIIHexDecode /DecodeParms [{up}]"), row),
+        // Two keys for the same.
+        (
+            format!("{filters} /DP [null null] /DecodeParms [null {up}]"),
+            row,
+        ),
+        (format!("{filters} /F /ASCIIHexDecode"), row),
+        (
+            "/Filter [/Crypt /ASCIIHexDecode] /DecodeParms [<< /Name --1 >> null]".into(),
+            row,
+        ),
+        (format!("{filters} /DecodeParms [null {up}]"), unknown_row),
+    ] {
+        for query in queries {
+            let refused = refusal(&source(&entries, data), query).expect_err(&entries);
+            assert_eq!(refused.object, Some(ObjectIdentifier::new(5, 0)));
+            assert_eq!(refused.part, UnreadablePart::Stream);
+        }
+    }
+}
+
 /// A stream that can't be decrypted is refused, not copied as an empty one. One that is empty in
 /// the source is copied as that.
 #[test]
